@@ -1,7 +1,7 @@
 REUTILISER LA BOITE ETANCHE 200 x 120 x 75 (cotes en mm, a verifier avant de couper)
 
 0  Agencement en coupe
-1  Platine haute : relais, ESP32, modules pH et Redox, ponts. Acrylique ou contreplaque 3 mm
+1  Platine haute : deux cartes de 2 relais, ESP32, modules pH et Redox, ponts. Acrylique ou contreplaque 3 mm
 2  Platine basse : alimentation LPV-20-12, tenue par 3 colliers. Meme matiere
 3  Facade logo MRT : acrylique 2 ou 3 mm grave, collee sur le couvercle
 4  Gabarit de percage de la face du bas (PDF A4 a l'echelle 1)
