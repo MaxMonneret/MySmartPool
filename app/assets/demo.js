@@ -5,9 +5,10 @@ const Demo = {
   start() {
     this.s = { ph: 7.98, rx: 640, t: 26.4, auto: false, pump: -1, until: 0, mix: 0, day: [0, 0, 0], rem: [3900, 4700, 620], cp: 2, cr: 2, cal: null, pts: [], tgt: null, k: 0,
       cfg: { resp: 'config', status: 'ok', alerts: true, flow_en: false, dosing: true, ph_low: 7.4, ph_high: 7.9, redox_low: 470, redox_high: 780, minutes: 5, mix: 10, maxs: 300, vol: 60, rate: [10, 10, 15], flow: [80, 80, 80], tank: [5000, 5000, 5000], ssid: '', to: '', from: '', host: 'smtp.gmail.com', port: 465, push_on: false, topic: 'msp-demo' } };
-    S.demo = true; S.conn = 'on'; S.hist = []; S.keys = new Set(); S.alerts = []; S.config = null; S.status = null;
+    S.demo = true; S.conn = 'on'; S.hist = []; S.doses = []; S.keys = new Set(); S.alerts = []; S.config = null; S.status = null;
     const now = Math.floor(Date.now() / 1000), rows = [];
     for (let i = 8640; i > 0; i--) { const d = i / 288; rows.push([now - i * 300, +(7.62 + .2 * Math.sin(d * 1.3) + .08 * Math.sin(d * 6.28) + Math.random() * .03).toFixed(2), Math.round(650 - 70 * Math.sin(d * 1.1) + 18 * Math.sin(d * 6.28) + Math.random() * 8), +(25.5 + 1.4 * Math.sin(d * 6.28) + Math.sin(d * .4)).toFixed(1), 0]); }
+    for (let j = 44; j >= 0; j--) { const t = now - j * 86400 - 7200; for (let k = 0; k < 2 + (j * 7) % 3; k++) rows.push([t - k * 9000, null, 24 + (j * 5 + k * 11) % 17, 18 + (j + k) % 9, 8]); for (let k = 0; k < 3 + (j * 5) % 4; k++) rows.push([t - 1300 - k * 7000, null, 28 + (j * 3 + k * 7) % 13, 21, 8 | 2 << 4]); if (j % 13 === 4) rows.push([t - 500, null, 22, 16, 8 | 1 << 4]); }
     addRecords(rows); this.timer = setInterval(() => this.tick(), 1000); afterConnect();
     setTimeout(() => this.emit({ resp: 'alert', status: 'ok', type: 'bidon_chlore', value: 480, ts: now }), 2500);
   },
@@ -17,7 +18,7 @@ const Demo = {
   tick() {
     const s = this.s; s.k++; if (s.mix > 0) s.mix--;
     if (s.pump >= 0 && Date.now() > s.until) { s.pump = -1; s.mix = s.cfg.mix * 60; }
-    if (s.auto && s.pump < 0 && !s.mix && s.k % 15 === 0 && s.ph > s.cfg.ph_high) { s.pump = 0; s.until = Date.now() + 8000; s.day[0] += 8; s.rem[0] -= 11; this.emit({ resp: 'dose', status: 'ok', p: 'ph_minus', ms: 8000 }); }
+    if (s.auto && s.pump < 0 && !s.mix && s.k % 15 === 0 && s.ph > s.cfg.ph_high) { s.pump = 0; s.until = Date.now() + 8000; s.day[0] += 8; s.rem[0] -= 11; addRecords([[Math.floor(Date.now() / 1000), null, 11, 8, 8]]); this.emit({ resp: 'dose', status: 'ok', p: 'ph_minus', ms: 8000 }); }
     if (s.pump === 0) s.ph -= .012;
     let mv = 1560, rmv = 1540; if (s.tgt != null) { s.cur += (s.tgt - s.cur) * .35; mv = rmv = s.cur; }
     const st = s.tgt == null || Math.abs(s.tgt - s.cur) < 3 ? 1 : 0;

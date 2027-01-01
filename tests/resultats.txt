@@ -32,9 +32,9 @@ OK     marche manuelle
 OK     STOP coupe la pompe et le mode auto
 OK     duree manuelle excessive refusee
 OK     seuils incoherents refuses
-       MTU 247 : 168 mesures, 168 recues
+       MTU 247 : 190 mesures, 190 recues
 OK     historique complet transfere
-       MTU 23 : 168 mesures, 168 recues
+       MTU 23 : 190 mesures, 190 recues
 OK     historique complet transfere
 OK     mauvais compte recu : rien n'est efface
 OK     bon compte : journal purge
@@ -52,9 +52,28 @@ pH 8.30, Redox 350 mV, eau 24.5 C
 OK     canal et texte corrects
 OK     pas de 2e notification avant 6 h
 OK     canal conserve apres redemarrage
+OK     suivi en ligne refuse sans code
+OK     suivi coupe : rien n'est mis en attente
+OK     suivi active avec un code
+OK     le code n'est jamais renvoye a l'appli
+       7 moyennes en 1 h
+OK     une moyenne toutes les 10 min
+OK     injection notee dans les deux journaux
+OK     bidon rempli note
+OK     internet coupe : rien n'est perdu
+OK     code refuse : signale, rien n'est perdu
+OK     envoi reussi : file videe
+       {"p_code":"ESSAI-ESSAI-ESSAI-ESSAI","p_lignes":[[1798985399,830,350,245,0],[1798985999,776,511,245,0],[1798986599,725,655,245,0],[1798987199,725,655,245,0],[1798987799,725,655,245,0],[1798988399,725,655,245,0],[1798988999,725,655,245,0],[1798989283,null,200,150,104],[1798989303,null,500,0,168]],"p_etat":{"rem":[4480,5000,5000],"auto":false,"fw":"3.5"}}
+OK     20 mL de chlore en 15 s et bidon de 5 L dans l'envoi
+OK     longue coupure : rattrapage par paquets de 60
+OK     file pleine : les plus anciennes lignes sont retirees
+OK     nouveau code : ancienne file effacee
+OK     appli recente : injections transmises avec leur volume
+OK     ancienne appli : injections sans valeur, courbes intactes
+OK     code et suivi conserves apres redemarrage
 
-47 controles, 0 echec(s)
-=== Carte 4G (modem simule)
+64 controles, 0 echec(s)
+=== ESP32 -DCARTE_4G_V11
 OK     relais coupes au demarrage
 OK     aucune dose sans mode automatique
 OK     aucune dose sans etalonnage, meme en auto
@@ -88,9 +107,9 @@ OK     marche manuelle
 OK     STOP coupe la pompe et le mode auto
 OK     duree manuelle excessive refusee
 OK     seuils incoherents refuses
-       MTU 247 : 168 mesures, 168 recues
+       MTU 247 : 190 mesures, 190 recues
 OK     historique complet transfere
-       MTU 23 : 168 mesures, 168 recues
+       MTU 23 : 190 mesures, 190 recues
 OK     historique complet transfere
 OK     mauvais compte recu : rien n'est efface
 OK     bon compte : journal purge
@@ -108,6 +127,25 @@ pH 8.30, Redox 350 mV, eau 24.5 C
 OK     canal et texte corrects
 OK     pas de 2e notification avant 6 h
 OK     canal conserve apres redemarrage
+OK     suivi en ligne refuse sans code
+OK     suivi coupe : rien n'est mis en attente
+OK     suivi active avec un code
+OK     le code n'est jamais renvoye a l'appli
+       7 moyennes en 1 h
+OK     une moyenne toutes les 10 min
+OK     injection notee dans les deux journaux
+OK     bidon rempli note
+OK     internet coupe : rien n'est perdu
+OK     code refuse : signale, rien n'est perdu
+OK     envoi reussi : file videe
+       {"p_code":"ESSAI-ESSAI-ESSAI-ESSAI","p_lignes":[[1798985399,830,350,245,0],[1798985999,776,511,245,0],[1798986599,725,655,245,0],[1798987199,725,655,245,0],[1798987799,725,655,245,0],[1798988399,725,655,245,0],[1798988999,725,655,245,0],[1798989283,null,200,150,104],[1798989303,null,500,0,168]],"p_etat":{"rem":[4480,5000,5000],"auto":false,"fw":"3.5"}}
+OK     20 mL de chlore en 15 s et bidon de 5 L dans l'envoi
+OK     longue coupure : rattrapage par paquets de 60
+OK     file pleine : les plus anciennes lignes sont retirees
+OK     nouveau code : ancienne file effacee
+OK     appli recente : injections transmises avec leur volume
+OK     ancienne appli : injections sans valeur, courbes intactes
+OK     code et suivi conserves apres redemarrage
 OK     numeros remis au format international
 OK     numero incomplet refuse
 OK     SIM avec code : code PIN demande
@@ -117,18 +155,18 @@ OK     vieux SMS STOP efface au demarrage sans etre execute
 OK     heure du reseau convertie en UTC
 OK     SMS de test recu par les deux numeros
 OK     ETAT avec accent : reponse avec les mesures
-       pH 8.30, Redox 350 mV, eau 24.5 C. Dosage auto actif. Bidons pH-/pH+/Cl : 4.4/5.0/4.8 L
+       pH 7.25, Redox 655 mV, eau 24.5 C. Dosage auto actif. Bidons pH-/pH+/Cl : 4.5/5.0/5.0 L
 OK     numero inconnu ou en-tete falsifie : ignore et efface
 OK     STOP : dosage coupe et confirme
 OK     aucune commande SMS ne peut demarrer une pompe
 OK     envoi refuse par le reseau : echec signale
 OK     alerte renvoyee apres l'echec
-       MySmartPool : Bidon chlore presque vide. Reste environ 400 mL, pense a recharger. pH 8.30, Redox 350 mV.
+       MySmartPool : Bidon chlore presque vide. Reste environ 400 mL, pense a recharger. pH 7.25, Redox 655 mV.
 OK     jamais plus de 30 SMS par jour
 OK     modem en panne pendant une marche : pompe coupee a l'heure
 OK     modem absent signale
 
-64 controles, 0 echec(s)
+81 controles, 0 echec(s)
 
 === Liaison Wi-Fi
 OK     mauvaise cle refusee

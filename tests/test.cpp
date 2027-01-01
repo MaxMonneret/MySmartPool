@@ -20,6 +20,7 @@ void calib(){
   run(15);cmd("{\"cmd\":\"cal_point\",\"probe\":\"ph\",\"buffer\":4.00}");cmd("{\"cmd\":\"cal_save\",\"probe\":\"ph\"}");
   cmd("{\"cmd\":\"cal_start\",\"probe\":\"redox\"}");g_mv[PIN_RX]=rxmv(0);run(15);cmd("{\"cmd\":\"cal_point\",\"probe\":\"redox\",\"buffer\":0}");g_mv[PIN_RX]=rxmv(470);run(15);cmd("{\"cmd\":\"cal_point\",\"probe\":\"redox\",\"buffer\":470}");cmd("{\"cmd\":\"cal_save\",\"probe\":\"redox\"}");}
 void set(float ph,float r){g_mv[PIN_PH]=phmv(ph);g_mv[PIN_RX]=rxmv(r);}
+std::vector<Rec>unb64(const std::string&all){std::vector<Rec>o;const std::string T="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";for(size_t p=0;(p=all.find("\"d\":\"",p))!=std::string::npos;){p+=5;size_t e=all.find('"',p);std::string r;for(size_t i=p;i+3<e;i+=4){uint32_t v=0;for(int k=0;k<4;k++){size_t q=T.find(all[i+k]);v=v<<6|(q==std::string::npos?0:q);}r+=(char)(v>>16);r+=(char)(v>>8);r+=(char)v;}for(size_t i=0;i+12<=r.size();i+=12){Rec x;memcpy(&x,r.data()+i,12);o.push_back(x);}}return o;}
 int main(){
   srand(1);g_pin[PIN_FLOW]=HIGH;set(8.4,300);setup();cfg.phLow=6.8f;cfg.phHigh=7.8f;cfg.rxLow=500;cfg.rxHigh=750;cfg.intervalMin=5;onRelay();CHECK(!on(0)&&!on(1)&&!on(2),"relais coupes au demarrage");
   run(1800);CHECK(starts[0]+starts[1]+starts[2]==0,"aucune dose sans mode automatique");
@@ -68,6 +69,19 @@ int main(){
   {Push*m=*(Push**)pushQueue->d[0].data();int c=sendPush(*m);printf("       %s | %s\n",m->title.c_str(),g_body.c_str());CHECK(c==200&&g_url=="https://ntfy.sh/"+(std::string)pushTopic&&pushTopic.length()==28&&g_body.find("380 mL")!=std::string::npos,"canal et texte corrects");}
   setAlert(A_TANK0,false,0);setAlert(A_TANK0,true,370);CHECK(pushQueue->d.size()==1,"pas de 2e notification avant 6 h");
   {String t=pushTopic;pushTopic="";pushOn=false;loadAll();CHECK(pushTopic==t&&pushOn,"canal conserve apres redemarrage");}
+  // Suivi en ligne et journal des injections
+  clr();cmd("{\"cmd\":\"set_cloud\",\"on\":true}");CHECK(rx("\"code\"").size()&&!cloudOn,"suivi en ligne refuse sans code");
+  run(3700);CHECK(cloudPending()==0,"suivi coupe : rien n'est mis en attente");
+  cmd("{\"cmd\":\"set_cloud\",\"on\":true,\"code\":\"ESSAI-ESSAI-ESSAI-ESSAI\"}");CHECK(cloudOn&&cloudCode=="ESSAI-ESSAI-ESSAI-ESSAI","suivi active avec un code");
+  clr();cmd("{\"cmd\":\"get_config\"}");CHECK(rx("\"cloud_on\":true").size()&&!rx("ESSAI-ESSAI").size(),"le code n'est jamais renvoye a l'appli");
+  cmd("{\"cmd\":\"set_mode\",\"auto\":false}");run(700);set(7.25,655);run(3600);{uint32_t q=cloudPending();printf("       %u moyennes en 1 h\n",q);CHECK(q>=6&&q<=8,"une moyenne toutes les 10 min");}
+  {uint32_t q=cloudPending(),l=logCount();cmd("{\"cmd\":\"pump\",\"p\":\"chlore\",\"s\":15}");run(20);CHECK(cloudPending()==q+1&&logCount()>=l+1,"injection notee dans les deux journaux");cmd("{\"cmd\":\"refill_tank\",\"probe\":\"chlore\"}");CHECK(cloudPending()==q+2,"bidon rempli note");}
+  {uint32_t q=cloudPending();g_http=-11;CHECK(!cloudStep()&&cloudPending()==q&&cloudResult==-11,"internet coupe : rien n'est perdu");g_http=403;cloudStep();CHECK(cloudResult==2&&cloudPending()==q,"code refuse : signale, rien n'est perdu");
+   g_http=200;bool more=cloudStep();CHECK(!more&&cloudPending()==0&&cloudResult==1,"envoi reussi : file videe");printf("       %s\n",g_body.c_str());CHECK(g_url.find("/rpc/msp_envoi")!=std::string::npos&&g_body.find(",200,150,104]")!=std::string::npos&&g_body.find(",500,0,168]")!=std::string::npos,"20 mL de chlore en 15 s et bidon de 5 L dans l'envoi");if(FILE*f=fopen("/tmp/envoi.json","w")){fputs(g_body.c_str(),f);fclose(f);}}
+  run(30000);{uint32_t q=cloudPending();cmd("{\"cmd\":\"pump\",\"p\":\"ph_minus\",\"s\":5}");for(int i=0;i<70;i++){Rec r=makeRec();r.ts+=i;cloudAppend(r);}int k=1;while(cloudStep())k++;CHECK(k==(int)((q+71+59)/60)&&cloudPending()==0,"longue coupure : rattrapage par paquets de 60");}
+  {for(int i=0;i<6100;i++){Rec r=makeRec();r.ts+=i;cloudAppend(r);}CHECK(cloudPending()<=6000&&cloudPending()>4000,"file pleine : les plus anciennes lignes sont retirees");cmd("{\"cmd\":\"set_cloud\",\"on\":true,\"code\":\"AUTRE-AUTRE-AUTRE-AUTRE\"}");CHECK(cloudPending()==0,"nouveau code : ancienne file effacee");}
+  for(int v:{3,2}){clr();char b[64];snprintf(b,64,"{\"cmd\":\"sync_request\",\"v\":%d}",v);cmd(b);run(120);std::string all;for(auto&x:g_notify)all+=x;auto a=unb64(all);int ev=0,val=0;for(auto&r:a)if(r.flags&8){ev++;if(r.rx!=INT16_MIN)val++;}CHECK(ev>0&&(v==3?val==ev:val==0),v==3?"appli recente : injections transmises avec leur volume":"ancienne appli : injections sans valeur, courbes intactes");}
+  {String t=cloudCode;cloudCode="";cloudOn=false;setup();CHECK(cloudOn&&cloudCode==t,"code et suivi conserves apres redemarrage");}
 #ifdef MODEM_4G
   #include "modem.h"
 #endif

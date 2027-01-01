@@ -71,7 +71,7 @@
 #define ENABLE_SMTP
 #include <ReadyMail.h>
 
-#define FW_VERSION "3.4"
+#define FW_VERSION "3.5"
 
 // Carte TTGO T-Call V1.3 : enlever les deux barres de la ligne suivante.
 //#define CARTE_TCALL
@@ -796,8 +796,87 @@ void gsmBegin() {
 }
 #endif
 
+// ---------------------------------------------------------------------------
+//  SUIVI EN LIGNE — mesures (moyennes de 10 min) et injections vers la base Supabase
+//  Sens unique : la carte n'y lit aucun ordre. Elle ne peut pas être pilotée par internet.
+// ---------------------------------------------------------------------------
+#define CLOUD_URL "https://mbvxifhcwzwousaonkzb.supabase.co/rest/v1/rpc/msp_envoi"
+#define CLOUD_KEY "sb_publishable_BdUUGhnu4XRLFQnFrXugtA_JCpBJXAz"   // clé publique : sans le code du bassin, elle ne donne accès à rien
+#define CLOUD_FILE "/cloud.bin"
+#define CLOUD_TMP  "/cloud.tmp"
+struct __attribute__((packed)) Rec { uint32_t ts; int16_t ph100, rx, t10; uint16_t flags; };
+const uint16_t F_EVENT = 8, F_MANUAL = 64, F_REFILL = 128;   // bits 4-5 : numéro de la pompe
+const size_t MAX_CLOUD_BYTES = 72000;      // 6 000 lignes : environ 40 jours sans internet
+const int CLOUD_BATCH = 60;
+String cloudCode; volatile bool cloudOn = false;
+volatile int cloudResult = 0;              // 0 = aucun envoi, 1 = envoyé, 2 = code refusé, sinon code d'erreur HTTP
+SemaphoreHandle_t fsMutex; size_t cloudPos = 0; bool fsOk = false;
+volatile bool cloudKick = false; volatile uint32_t cloudGen = 0;
+
+/// Supprime le début d'un journal. Retourne le nombre d'octets retirés.
+size_t dropHead(const char* name, const char* tmpName, size_t bytes) {
+  File src = LittleFS.open(name, "r");
+  if (!src) return 0;
+  if (bytes >= src.size()) { bytes = src.size(); src.close(); LittleFS.remove(name); return bytes; }
+  File tmp = LittleFS.open(tmpName, "w");
+  if (!tmp) { src.close(); return 0; }
+  src.seek(bytes);
+  uint8_t buf[512]; int n; bool ok = true;
+  while ((n = src.read(buf, sizeof(buf))) > 0) { ok &= tmp.write(buf, n) == (size_t)n; feedLoopWDT(); }
+  src.close(); tmp.close();
+  if (!ok) { LittleFS.remove(tmpName); return 0; }   // flash pleine : on garde l'original
+  LittleFS.remove(name); LittleFS.rename(tmpName, name); return bytes;
+}
+void cloudAppend(const Rec& r) {           // appelé par loop()
+  if (!fsOk || !cloudOn || r.ts < 1700000000UL) return;
+  xSemaphoreTake(fsMutex, portMAX_DELAY);
+  size_t size = 0; File f = LittleFS.open(CLOUD_FILE, "a");
+  if (f) { f.write((const uint8_t*)&r, sizeof(r)); size = f.size(); f.close(); }
+  if (size > MAX_CLOUD_BYTES) { size_t d = dropHead(CLOUD_FILE, CLOUD_TMP, (MAX_CLOUD_BYTES / 4 / sizeof(Rec)) * sizeof(Rec)); cloudPos = cloudPos > d ? cloudPos - d : 0; cloudGen++; }
+  xSemaphoreGive(fsMutex);
+}
+void cloudClear() {
+  xSemaphoreTake(fsMutex, portMAX_DELAY); if (LittleFS.exists(CLOUD_FILE)) LittleFS.remove(CLOUD_FILE); cloudPos = 0; cloudGen++; xSemaphoreGive(fsMutex);
+}
+uint32_t cloudPending() {
+  if (!fsOk) return 0;
+  xSemaphoreTake(fsMutex, portMAX_DELAY);
+  size_t n = 0; if (LittleFS.exists(CLOUD_FILE)) { File f = LittleFS.open(CLOUD_FILE, "r"); if (f) { n = f.size(); f.close(); } }
+  n = n > cloudPos ? n - cloudPos : 0; xSemaphoreGive(fsMutex); return n / sizeof(Rec);
+}
+String cloudNum(int16_t v) { return v == INT16_MIN ? String("null") : String((int)v); }
+String cloudState();                       // défini plus bas : bidons, mode, version
+/// Envoie un paquet. Retourne true s'il reste des lignes à envoyer tout de suite.
+bool cloudStep() {
+  Rec b[CLOUD_BATCH]; int n = 0; uint32_t gen;
+  xSemaphoreTake(fsMutex, portMAX_DELAY);
+  gen = cloudGen;
+  if (LittleFS.exists(CLOUD_FILE)) { File f = LittleFS.open(CLOUD_FILE, "r"); if (f) { if (f.size() > cloudPos) { f.seek(cloudPos); n = f.read((uint8_t*)b, sizeof(b)) / (int)sizeof(Rec); } f.close(); } }
+  xSemaphoreGive(fsMutex);
+  xSemaphoreTake(netMutex, portMAX_DELAY); String code = cloudCode; xSemaphoreGive(netMutex);
+  String body = "{\"p_code\":\"" + jsonEsc(code) + "\",\"p_lignes\":["; body.reserve(200 + n * 34);
+  for (int i = 0; i < n; i++) body += String(i ? "," : "") + "[" + String(b[i].ts) + "," + cloudNum(b[i].ph100) + "," + cloudNum(b[i].rx) + "," + cloudNum(b[i].t10) + "," + String((unsigned)b[i].flags) + "]";
+  body += "],\"p_etat\":" + cloudState() + "}";
+  WiFiClientSecure client; client.setInsecure();
+  HTTPClient https; https.setTimeout(10000);
+  int http = -1;
+  if (https.begin(client, String(CLOUD_URL))) { https.addHeader("apikey", CLOUD_KEY); https.addHeader("Content-Type", "application/json"); http = https.POST(body); https.end(); }
+  Serial.printf("Suivi en ligne : %d lignes, code HTTP %d\n", n, http);
+  cloudResult = http == 200 ? 1 : http == 401 || http == 403 ? 2 : http;
+  if (http != 200) return false;
+  xSemaphoreTake(fsMutex, portMAX_DELAY);
+  bool more = false;
+  if (gen == cloudGen && n) {               // le fichier n'a pas été raccourci pendant l'envoi
+    cloudPos += n * sizeof(Rec);
+    File f = LittleFS.open(CLOUD_FILE, "r"); size_t size = f ? f.size() : 0; if (f) f.close();
+    if (cloudPos >= size) { LittleFS.remove(CLOUD_FILE); cloudPos = 0; } else more = true;
+  } else more = n > 0;
+  xSemaphoreGive(fsMutex);
+  return more;
+}
+
 void netTask(void*) {
-  uint32_t lastTry = 0; bool was = false; uint32_t retryAt = 0; Mail* pending = nullptr; Sms* sms = nullptr; uint32_t smsAt = 0; Push* push = nullptr; uint32_t pushAt = 0;
+  uint32_t lastTry = 0; bool was = false; uint32_t retryAt = 0; Mail* pending = nullptr; Sms* sms = nullptr; uint32_t smsAt = 0; Push* push = nullptr; uint32_t pushAt = 0; uint32_t cloudAt = 0;
   for (;;) {
     NetCfg c = netCopy();
     bool up = WiFi.status() == WL_CONNECTED;
@@ -827,6 +906,10 @@ void netTask(void*) {
       mailResult = ok ? 1 : 2;
       if (ok || ++pending->tries >= 3) { delete pending; pending = nullptr; }
       else retryAt = millis() + 300000;
+    }
+    if (up && cloudOn && timeValid() && !push && !sms && (cloudKick || (int32_t)(millis() - cloudAt) >= 0)) {   // les alertes passent d'abord
+      cloudKick = false;
+      bool more = cloudStep(); cloudAt = millis() + (more ? 2000 : 600000);
     }
     vTaskDelay(pdMS_TO_TICKS(500));
   }
@@ -909,10 +992,8 @@ const char* computeCal(const CalSession& s, Cal& c, bool isPh) {   // nullptr si
 // ---------------------------------------------------------------------------
 #define LOG_FILE "/hist3.bin"
 #define LOG_TMP  "/hist3.tmp"
-struct __attribute__((packed)) Rec { uint32_t ts; int16_t ph100, rx, t10; uint16_t flags; };
 const size_t MAX_LOG_BYTES = 360000;    // 30 000 mesures, environ 100 jours à 5 min
-bool fsOk = false;
-File syncFile; uint32_t syncLeft = 0, syncCount = 0; bool syncing = false, syncV2 = false;
+File syncFile; uint32_t syncLeft = 0, syncCount = 0; bool syncing = false, syncV2 = false, syncEvents = false;
 
 int16_t toI16(float v) { return isnan(v) ? INT16_MIN : (int16_t)constrain(lroundf(v), -32767L, 32767L); }
 Rec makeRec() {
@@ -921,26 +1002,37 @@ Rec makeRec() {
   r.flags = (phP.fault ? 1 : 0) | (rxP.fault ? 2 : 0) | (calActive ? 4 : 0);
   return r;
 }
-void dropOldest(size_t bytes) {   // supprime le début du journal
-  File src = LittleFS.open(LOG_FILE, "r");
-  if (!src) return;
-  if (bytes >= src.size()) { src.close(); LittleFS.remove(LOG_FILE); return; }
-  File tmp = LittleFS.open(LOG_TMP, "w");
-  if (!tmp) { src.close(); return; }
-  src.seek(bytes);
-  uint8_t buf[512]; int n; bool ok = true;
-  while ((n = src.read(buf, sizeof(buf))) > 0) { ok &= tmp.write(buf, n) == (size_t)n; feedLoopWDT(); }
-  src.close(); tmp.close();
-  if (!ok) { LittleFS.remove(LOG_TMP); return; }   // flash pleine : on garde l'original
-  LittleFS.remove(LOG_FILE); LittleFS.rename(LOG_TMP, LOG_FILE);
-}
-void logMeasurement() {
-  if (!fsOk || !timeValid()) return;   // sans heure fiable, rien d'exploitable
-  size_t size = 0;
+void dropOldest(size_t bytes) { dropHead(LOG_FILE, LOG_TMP, bytes); }
+void logRec(const Rec& r) {
   File f = LittleFS.open(LOG_FILE, "a");
   if (!f) return;
-  Rec r = makeRec(); f.write((uint8_t*)&r, sizeof(r)); size = f.size(); f.close();
+  f.write((const uint8_t*)&r, sizeof(r)); size_t size = f.size(); f.close();
   if (size > MAX_LOG_BYTES && !syncing) dropOldest((MAX_LOG_BYTES / 2 / sizeof(Rec)) * sizeof(Rec));
+}
+void logMeasurement() { if (fsOk && timeValid()) logRec(makeRec()); }   // sans heure fiable, rien d'exploitable
+/// Injection ou bidon rempli, dans le même journal que les mesures. ml x10, ou mL / 10 pour un remplissage.
+void logEvent(uint8_t p, float ml, uint32_t ms, uint16_t kind) {
+  if (!fsOk || !timeValid()) return;
+  Rec r; r.ts = (uint32_t)time(nullptr); r.ph100 = INT16_MIN;
+  r.rx = toI16(kind == F_REFILL ? ml / 10 : ml * 10); r.t10 = toI16(ms / 100.0f); r.flags = F_EVENT | (p << 4) | kind;
+  logRec(r); cloudAppend(r);
+}
+/// Appelé chaque seconde : moyenne de 10 minutes pour le suivi en ligne.
+void cloudSample() {
+  static float sum[3]; static uint16_t n[3], total = 0, bad[3]; static uint32_t slot = 0;
+  if (!cloudOn || !timeValid()) { total = 0; for (int i = 0; i < 3; i++) { sum[i] = 0; n[i] = bad[i] = 0; } slot = 0; return; }
+  uint32_t ts = (uint32_t)time(nullptr), k = ts / 600;
+  if (slot && k != slot && total) {
+    Rec r; r.ts = slot * 600 + 599 < ts ? slot * 600 + 599 : ts;
+    r.ph100 = n[0] ? toI16(sum[0] / n[0] * 100) : INT16_MIN; r.rx = n[1] ? toI16(sum[1] / n[1]) : INT16_MIN; r.t10 = n[2] ? toI16(sum[2] / n[2] * 10) : INT16_MIN;
+    r.flags = (bad[0] * 2 > total ? 1 : 0) | (bad[1] * 2 > total ? 2 : 0) | (bad[2] * 2 > total ? 4 : 0);
+    cloudAppend(r); total = 0; for (int i = 0; i < 3; i++) { sum[i] = 0; n[i] = bad[i] = 0; }
+  }
+  slot = k; if (total < 60000) total++;
+  if (calActive) { bad[2]++; return; }
+  if (phP.fault) bad[0]++; else { sum[0] += phP.value; n[0]++; }
+  if (rxP.fault) bad[1]++; else { sum[1] += rxP.value; n[1]++; }
+  if (!isnan(waterTemp)) { sum[2] += waterTemp; n[2]++; }
 }
 uint32_t logCount() {
   if (!fsOk || !LittleFS.exists(LOG_FILE)) return 0;
@@ -957,8 +1049,8 @@ String base64(const uint8_t* d, size_t n) {
   return o;
 }
 void endSync() { if (syncFile) syncFile.close(); syncing = false; }
-void startSync(bool v2) {
-  endSync();
+void startSync(bool v2, bool events) {
+  endSync(); syncEvents = events;
   syncCount = syncLeft = logCount(); syncV2 = v2;
   sendResponse("sync_request", true, "\"count\":" + String(v2 ? syncCount : syncCount * 3));
   if (syncCount) syncFile = LittleFS.open(LOG_FILE, "r");
@@ -972,7 +1064,9 @@ void stepSync() {     // quelques mesures à chaque tour : la régulation contin
     int got = syncFile.read((uint8_t*)b, want * sizeof(Rec));
     if (got != (int)(want * sizeof(Rec))) { endSync(); syncCount = 0; sendError("sync_request", "lecture"); return; }
     syncLeft -= want;
+    if (!syncEvents) for (uint32_t i = 0; i < want; i++) if (b[i].flags & F_EVENT) b[i].ph100 = b[i].rx = b[i].t10 = INT16_MIN;   // appli 3.5 et avant
     if (syncV2) sendJson("{\"sync\":\"b\",\"d\":\"" + base64((uint8_t*)b, got) + "\"}");
+    else if (b[0].flags & F_EVENT) continue;
     else {            // ancienne appli : une valeur par message
       String ts = ",\"ts\":" + String(b[0].ts) + ",\"v\":";
       sendJson("{\"sync\":\"point\",\"t\":0" + ts + String(b[0].ph100 / 100.0f, 2) + "}");
@@ -996,8 +1090,9 @@ uint32_t computeDoseMs(uint8_t p, float deviation) {
   float ms = ml / cfg.flow[p] * 60000.0f;
   return (uint32_t)constrain(ms, 500.0f, (float)DOSE_MS_MAX);
 }
-void accountDose(uint8_t p, uint32_t ms) {
+void accountDose(uint8_t p, uint32_t ms, bool manual) {
   float ml = ms / 60000.0f * cfg.flow[p];
+  logEvent(p, ml, ms, manual ? F_MANUAL : 0);
   st.dayMs[p] += ms; st.doseMs[p] += ms; st.doseMl[p] += ml;
   st.remain[p] = st.remain[p] > ml ? st.remain[p] - ml : 0;
   saveState();                       // avant la fin de la dose : un redémarrage ne remet rien à zéro
@@ -1050,7 +1145,7 @@ const char* tryDose(uint8_t p, float value, float deviation, uint32_t now) {
   if (!requestPump(p, ms, false)) return "injection";
   if (t.doses++ == 0) t.first = value;
   lastPump = p;
-  accountDose(p, ms);
+  accountDose(p, ms, false);
   Serial.printf("DOSE %s %lu ms\n", PUMP_NAME[p], (unsigned long)ms);
   sendResponse("dose", true, "\"p\":\"" + String(PUMP_NAME[p]) + "\",\"ms\":" + String(ms));
   return nullptr;
@@ -1145,6 +1240,7 @@ String arr(float a, float b, float c, int d) { return "[" + String(a, d) + "," +
 #if defined(MODEM_4G)
 String operatorCopy() { xSemaphoreTake(netMutex, portMAX_DELAY); String o = gsmOperator; xSemaphoreGive(netMutex); return o; }
 #endif
+String cloudState() { return "{\"rem\":" + arr(st.remain[0], st.remain[1], st.remain[2], 0) + ",\"auto\":" + (cfg.autoMode ? "true" : "false") + ",\"fw\":\"" FW_VERSION "\"}"; }
 void sendStatus() {
   uint32_t now = millis();
   uint32_t mix = mixLeft(now);
@@ -1159,6 +1255,7 @@ void sendStatus() {
     + ",\"gsm\":\"" + String((const char*)gsmState) + "\",\"gsmq\":" + String((int)gsmSignal) + ",\"gsmr\":" + String((int)gsmResult) + ",\"gsmop\":\"" + jsonEsc(operatorCopy()) + "\""
 #endif
     + ",\"time\":" + (timeValid() ? "true" : "false")
+    + ",\"cloud\":" + String((int)cloudResult) + ",\"cloudq\":" + String(cloudPending())
     + ",\"log\":" + String(logCount()) + ",\"heap\":" + String(ESP.getFreeHeap()));
 }
 void sendConfig() {
@@ -1171,6 +1268,7 @@ void sendConfig() {
 #if defined(MODEM_4G)
     + ",\"gsm1\":\"" + jsonEsc(gsm.num[0]) + "\",\"gsm2\":\"" + jsonEsc(gsm.num[1]) + "\",\"gsm_pin\":" + (gsm.pin.length() ? "true" : "false")
 #endif
+    + ",\"cloud_on\":" + (cloudOn ? "true" : "false")
     + ",\"push_on\":" + (pushOn ? "true" : "false") + ",\"topic\":\"" + pushTopic + "\""
     + ",\"smsu\":\"" + jsonEsc(net.smsUser) + "\",\"ip\":\"" + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("")) + "\",\"lport\":" + String(TCP_PORT) + ",\"lkey\":\"" + linkKey + "\"");
 }
@@ -1213,7 +1311,7 @@ void handleCommand(const String& j) {
     if (cfg.autoMode) return sendError(cmd, "mode_auto");
     uint32_t ms = (uint32_t)(s * 1000);
     if (!requestPump(p, ms, true)) return sendError(cmd, "pompe_occupee");
-    lastPump = p; accountDose(p, ms); sendResponse(cmd, true);
+    lastPump = p; accountDose(p, ms, true); sendResponse(cmd, true);
   }
   else if (cmd == "get_status") sendStatus();
   else if (cmd == "get_config") sendConfig();
@@ -1257,7 +1355,7 @@ void handleCommand(const String& j) {
   else if (cmd == "refill_tank") {
     int p = pumpIndex(jsonString(j, "probe"));
     if (p < 0) return sendError(cmd, "parametre");
-    st.remain[p] = cfg.tank[p]; setAlert((AlertId)(A_TANK0 + p), false, 0); saveState();
+    st.remain[p] = cfg.tank[p]; setAlert((AlertId)(A_TANK0 + p), false, 0); saveState(); logEvent(p, cfg.tank[p], 0, F_REFILL);
     sendResponse(cmd, true, "\"probe\":\"" + String(PUMP_NAME[p]) + "\"");
   }
   else if (cmd == "set_network") {
@@ -1271,6 +1369,14 @@ void handleCommand(const String& j) {
     prefs.putString("ssid", c.ssid); prefs.putString("wpwd", c.wpwd); prefs.putString("to", c.to);
     prefs.putString("from", c.from); prefs.putString("fpwd", c.fpwd); prefs.putString("host", c.host); prefs.putInt("port", c.port);
     wifiKick = true; sendResponse(cmd, true);
+  }
+  else if (cmd == "set_cloud") {
+    String k = jsonHas(j, "code") ? jsonString(j, "code") : cloudCode; bool on = jsonBool(j, "on");
+    if (k.length() > 40 || (on && k.length() < 20)) return sendError(cmd, "code");
+    if (k != cloudCode) cloudClear();             // autre bassin : ne pas y envoyer les anciennes lignes
+    xSemaphoreTake(netMutex, portMAX_DELAY); cloudCode = k; xSemaphoreGive(netMutex);
+    cloudOn = on; cloudResult = 0; cloudKick = on;
+    prefs.putString("ccod", k); prefs.putString("con", on ? "1" : "0"); sendResponse(cmd, true);
   }
   else if (cmd == "set_push") { pushOn = jsonBool(j, "on"); prefs.putString("pon", pushOn ? "1" : "0"); sendResponse(cmd, true); }
   else if (cmd == "test_push") { if (queuePush("MySmartPool", "Notification de test : les alertes arriveront ici.")) sendResponse(cmd, true); else sendError(cmd, "push_non_configure"); }
@@ -1303,7 +1409,7 @@ void handleCommand(const String& j) {
     tokenBuffer = ""; sendResponse(cmd, true, "\"len\":" + String(outlookToken.length()));
   }
   else if (cmd == "measure_now") { measureAndSend(); lastMeasure = millis(); measured = true; sendResponse(cmd, true); }
-  else if (cmd == "sync_request") startSync(jsonNumber(j, "v") == 2);
+  else if (cmd == "sync_request") startSync(jsonNumber(j, "v") >= 2, jsonNumber(j, "v") >= 3);
   else if (cmd == "sync_ack") {
     double n = jsonNumber(j, "n");                // l'appli confirme le nombre reçu : sinon on n'efface rien
     if (syncing || syncCount == 0 || (!isnan(n) && (uint32_t)n != syncCount)) { sendResponse(cmd, syncCount == 0 && !syncing); syncCount = 0; return; }
@@ -1386,7 +1492,8 @@ void setup() {
   mailQueue = xQueueCreate(6, sizeof(Mail*));
   smsQueue = xQueueCreate(6, sizeof(Sms*));
   pushQueue = xQueueCreate(6, sizeof(Push*));
-  netMutex = xSemaphoreCreateMutex();
+  netMutex = xSemaphoreCreateMutex(); fsMutex = xSemaphoreCreateMutex();
+  cloudCode = prefs.getString("ccod", ""); cloudOn = prefs.getString("con", "") == "1" && cloudCode.length() >= 20;
   xTaskCreatePinnedToCore(pumpTask, "pompes", 3072, nullptr, 10, nullptr, 1);
 
   BLEDevice::init("MySmartPool");
@@ -1450,7 +1557,7 @@ void loop() {
     updateProbe(phP, PIN_PH, cfg.ph, 4.0f, 10.0f);
     updateProbe(rxP, PIN_RX, cfg.rx, 100.0f, 950.0f);
     if (calActive && now - calSince > CAL_TIMEOUT_MS) { calActive = false; calPh.n = calRx.n = 0; }
-    checkDay();
+    checkDay(); cloudSample();
     if (pumpEver && pumpActive == NO_PUMP && (int32_t)(now - lastPumpEnd) > 86400000L) pumpEver = false;
     regulate(now);
     if (liveOn && now - liveSince > 300000UL) liveOn = false;

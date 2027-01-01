@@ -7,7 +7,7 @@ const store = { get(k, d) { try { const v = localStorage.getItem(k); return v ==
 const S = {
   conn: 'off', via: '', wifi: store.get('wifi', null), demo: false, found: [], live: null, liveAt: 0, status: null, lastSync: 0, syncing: false, syncRx: 0, fg: true, tries: 0,
   config: store.get('config', null), addr: store.get('addr', null), alerts: store.get('alerts', []), seen: store.get('seen', 0),
-  hist: [], keys: new Set(), unit: store.get('unit', 'C'), pending: store.get('pending', {})
+  hist: [], doses: [], keys: new Set(), unit: store.get('unit', 'C'), pending: store.get('pending', {})
 };
 const PUMPS = ['ph_minus', 'ph_plus', 'chlore'], PUMP_FR = ['pH−', 'pH+', 'Chlore'];
 const DEF = { ph_low: 7.4, ph_high: 7.9, redox_low: 470, redox_high: 780, minutes: 1, alerts: true, flow_en: false, mix: 10, maxs: 300, vol: 60, rate: [10, 10, 15], flow: [80, 80, 80], tank: [5000, 5000, 5000], ssid: '', to: '', from: '', smsu: '', gsm1: '', gsm2: '' };
@@ -31,6 +31,7 @@ const ERR = {
   parametre: 'Valeur refusée par la carte : hors limites.', seuils: 'Seuils incohérents : laisse au moins 0,2 pH et 20 mV d’écart.',
   mode_auto: 'Coupe d’abord le dosage automatique.', pompe_occupee: 'Une pompe tourne déjà.', instable: 'La mesure bouge encore. Attends qu’elle se stabilise.',
   pente_anormale: 'Écart anormal entre les deux solutions : sonde usée, solutions inversées ou câblage à revoir.', points_identiques: 'Les deux solutions donnent la même tension : sonde ou câblage à vérifier.',
+  code: 'Code de suivi refusé par la carte.',
   aucun_point: 'Aucun point enregistré.', reseau_non_configure: 'Règle d’abord le Wi-Fi et l’adresse email.', push_non_configure: 'Règle le Wi-Fi et active les notifications d’abord.', numero: 'Entre un numéro complet, par exemple 06 12 34 56 78. Le code PIN ne contient que des chiffres.', sms_non_configure: 'Règle d’abord le Wi-Fi, l’identifiant et la clé Free Mobile.', sans_wifi: 'Le Nano n’a pas de Wi-Fi : pas d’envoi d’email.', inconnue: 'Le firmware de la carte est trop ancien : installe la version 3.'
 };
 const errText = e => ERR[e && e.message] || 'Échec : ' + (e && e.message || 'inconnu');
@@ -41,7 +42,7 @@ window.onBleData = text => {
   if (m.sync === 'b') { receiveBatch(m.d); return; }
   if (m.resp === 'sync_request' && m.status === 'done') { finishSync(m.n); return; }
   if (m.resp === 'alert') { addAlert(m); return; }
-  if (m.resp === 'dose') { toast('Injection ' + PUMP_FR[PUMPS.indexOf(m.p)] + ' : ' + nf(m.ms / 1000, 1) + ' s'); return; }
+  if (m.resp === 'dose') { const p = PUMPS.indexOf(m.p); if (isNano()) addRecords([[Math.floor(Date.now() / 1000), null, m.ms / 60000 * cfg().flow[p], m.ms / 1000, 8 | p << 4]]); toast('Injection ' + PUMP_FR[p] + ' : ' + nf(m.ms / 1000, 1) + ' s'); return; }
   if (m.resp === 'status') { S.status = m; if (!S.demo) store.set('cal', { cal_ph: m.cal_ph, cal_rx: m.cal_rx, cd_ph: m.cd_ph, cd_rx: m.cd_rx }); if (m.log > 0 && Date.now() - S.lastSync > 60000) startSync(); if (!S.demo && m.wifi && S.config && S.config.lkey && !S.config.ip) link.send({ cmd: 'get_config' }); refresh('status'); }
   if (m.resp === 'config') { S.config = m; if (!S.demo) { store.set('config', m); if (m.ip && m.lkey) store.set('wifi', S.wifi = { ip: m.ip, port: m.lport, key: m.lkey }); } refresh('config'); }
   const w = waits[m.resp];
@@ -81,7 +82,7 @@ function openLink(n) {
   else if (S.addr) native.connect(S.addr);
 }
 window.onBleFound = json => { const d = JSON.parse(json); const i = S.found.findIndex(x => x.addr === d.addr); i < 0 ? S.found.push(d) : S.found[i] = d; refresh('conn'); };
-window.onForeground = v => { S.fg = v === 'true'; if (S.conn === 'on') link.send({ cmd: 'live', on: S.fg }); else if (S.fg && !S.demo && S.conn === 'off' && (S.addr || S.wifi)) { S.tries = 0; reconnectLater(300); } };
+window.onForeground = v => { S.fg = v === 'true'; if (S.fg && typeof cloudPull === 'function') cloudPull(); if (S.conn === 'on') link.send({ cmd: 'live', on: S.fg }); else if (S.fg && !S.demo && S.conn === 'off' && (S.addr || S.wifi)) { S.tries = 0; reconnectLater(300); } };
 function dropWaits() { for (const k in waits) { clearTimeout(waits[k].t); waits[k].no(new Error('hors_ligne')); delete waits[k]; } }
 let recT;
 function reconnectLater(ms) {
@@ -106,13 +107,15 @@ async function afterConnect() {
 setInterval(() => { if (S.conn === 'on' && S.fg) link.send({ cmd: 'live', on: true }); }, 120000);
 
 // ---------------------------------------------------------------- Historique : [ts, ph, redox, temp, drapeaux]
+// Drapeau 8 = injection : [ts, vide, mL, secondes, 8 | pompe << 4 | 64 si manuelle | 128 si bidon rempli]
+function fromWire(r) { const [ts, p, x, t, f] = r; return f & 8 ? [ts, null, x == null ? 0 : f & 128 ? x * 10 : x / 10, t == null ? 0 : t / 10, f] : [ts, p == null ? null : p / 100, x, t == null ? null : t / 10, f]; }
 function decodeBatch(b64) {
   const raw = atob(b64), dv = new DataView(new ArrayBuffer(raw.length)), out = [];
   for (let i = 0; i < raw.length; i++) dv.setUint8(i, raw.charCodeAt(i));
   const g = v => v === -32768 ? null : v;
   for (let o = 0; o + 12 <= raw.length; o += 12) {
     const p = g(dv.getInt16(o + 4, true)), r = g(dv.getInt16(o + 6, true)), t = g(dv.getInt16(o + 8, true));
-    out.push([dv.getUint32(o, true), p == null ? null : p / 100, r, t == null ? null : t / 10, dv.getUint16(o + 10, true)]);
+    out.push(fromWire([dv.getUint32(o, true), p, r, t, dv.getUint16(o + 10, true)]));
   }
   return out;
 }
@@ -128,17 +131,24 @@ function parseCsv(txt) {
 }
 /** Ajoute des mesures sans doublon. Retourne false si l'écriture sur le téléphone a échoué. */
 function addRecords(list) {
-  const fresh = list.filter(r => r[0] > 1e9 && !S.keys.has(r[0]) && S.keys.add(r[0]));
+  const fresh = list.filter(r => r[0] > 1e9 && !S.keys.has(keyOf(r)) && S.keys.add(keyOf(r)));
   if (!fresh.length) return true;
-  if (!S.demo && native && !native.appendHistory(fresh.map(toLine).join(''))) { fresh.forEach(r => S.keys.delete(r[0])); return false; }
+  if (!S.demo && native && !native.appendHistory(fresh.map(toLine).join(''))) { fresh.forEach(r => S.keys.delete(keyOf(r))); return false; }
+  return place(fresh);
+}
+const keyOf = r => r[4] & 8 ? 'd' + r[0] + '_' + (r[4] & 240) : r[0];
+function place(all) {
+  const fresh = all.filter(r => !(r[4] & 8)), ev = all.filter(r => r[4] & 8);
+  if (ev.length) { for (const r of ev) S.doses.push([r[0], r[4] >> 4 & 3, r[2] || 0, r[3] || 0, r[4] & 128 ? 2 : r[4] & 64 ? 1 : 0]); S.doses.sort((a, b) => a[0] - b[0]); }
+  if (!fresh.length) return true;
   const sorted = !S.hist.length || fresh[0][0] > S.hist[S.hist.length - 1][0];
   for (const r of fresh) S.hist.push(r);
   if (!sorted || fresh.length > 1) S.hist.sort((a, b) => a[0] - b[0]);
   return true;
 }
-function loadHistory() { S.hist = []; S.keys = new Set(); const t = native ? native.readHistory() : ''; for (const r of parseCsv(t)) if (!S.keys.has(r[0])) { S.keys.add(r[0]); S.hist.push(r); } S.hist.sort((a, b) => a[0] - b[0]); }
+function loadHistory() { S.hist = []; S.doses = []; S.keys = new Set(); const t = native ? native.readHistory() : '', all = []; for (const r of parseCsv(t)) if (!S.keys.has(keyOf(r))) { S.keys.add(keyOf(r)); all.push(r); } place(all); }
 let batch = [];
-function startSync() { if (S.syncing && Date.now() - S.lastSync < 120000) return; S.syncing = true; S.lastSync = Date.now(); batch = []; link.send({ cmd: 'sync_request', v: 2 }); }
+function startSync() { if (S.syncing && Date.now() - S.lastSync < 120000) return; S.syncing = true; S.lastSync = Date.now(); batch = []; link.send({ cmd: 'sync_request', v: 3 }); }
 function receiveBatch(d) { try { for (const r of decodeBatch(d)) batch.push(r); } catch (e) { /* compte faux : la carte gardera tout */ } }
 function finishSync(n) {
   S.syncing = false; const got = batch.length, ok = got === n && addRecords(batch); batch = [];
