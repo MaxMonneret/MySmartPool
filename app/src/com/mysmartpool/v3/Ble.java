@@ -96,6 +96,8 @@ class Ble {
         } catch (Exception e) { out.onBleState("error", "connexion"); return; }
         arm(connectTimeout, 15000);
     }
+    /** Coupe sans prévenir la page : le Wi-Fi prend le relais. */
+    void drop() { stopScan(); address = null; close(); }
     void disconnect() { stopScan(); address = null; close(); out.onBleState("disconnected", "user"); }
     private void close() {
         reset();

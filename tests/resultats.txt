@@ -38,5 +38,33 @@ OK     historique complet transfere
 OK     mauvais compte recu : rien n'est efface
 OK     bon compte : journal purge
 OK     mot de passe avec guillemets conserve
+OK     SMS refuse tant qu'il n'est pas regle
+OK     reglage SMS garde quand on change le Wi-Fi
+OK     bidon presque vide : un SMS, meme sans email
+       MySmartPool : Bidon chlore presque vide. Reste environ 420 mL, pense a recharger. pH 8.30, Redox 350 mV.
+OK     adresse du service SMS correcte
+OK     meme alerte repetee : pas de 2e SMS avant 6 h
+OK     rien n'est envoye tant que les notifications sont coupees
+OK     bidon presque vide : une notification
+       Bidon pH- presque vide | Reste environ 380 mL, pense a recharger.
+pH 8.30, Redox 350 mV, eau 24.5 C
+OK     canal et texte corrects
+OK     pas de 2e notification avant 6 h
+OK     canal conserve apres redemarrage
 
-37 controles, 0 echec(s)
+47 controles, 0 echec(s)
+
+Liaison Wi-Fi :
+OK     mauvaise cle refusee
+OK     connexion Wi-Fi avec la bonne cle
+OK     etat de la carte recu
+OK     reglages, adresse et cle recus
+OK     mesures en direct
+OK     pompe commandee en Wi-Fi
+OK     arret des pompes en Wi-Fi
+OK     liaison tenue au-dela de 40 s grace au ping
+OK     adresse changee : carte retrouvee
+OK     le dernier telephone connecte prend la main
+OK     commande sans cle refusee
+0 echec(s)
+OK     carte eteinte : coupure signalee

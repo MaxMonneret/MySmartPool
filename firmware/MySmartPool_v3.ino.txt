@@ -1,6 +1,6 @@
 /*
  * ============================================================================
- *  MySmartPool v3.1 — Régulation pH / chlore de piscine, Bluetooth + Wi-Fi
+ *  MySmartPool v3.3 — Régulation pH / chlore de piscine, Bluetooth + Wi-Fi
  * ============================================================================
  *  CARTES : ESP32 DevKit (WROOM-32, 30 ou 38 broches)  -> "ESP32 Dev Module"
  *           Arduino Nano ESP32                         -> "Arduino Nano ESP32"
@@ -20,6 +20,13 @@
  *    Relais pH-        GPIO25     D13     \
  *    Relais pH+        GPIO26     D12      > actifs à l'état BAS
  *    Relais chlore     GPIO27     D7      /
+ *
+ *  LIAISONS : Bluetooth, et Wi-Fi local (port 4210) une fois le Wi-Fi réglé dans l'appli.
+ *  ALERTES  : dans l'appli, par notification (appli gratuite ntfy), par email, et par SMS avec un abonnement Free Mobile.
+ *
+ *  TTGO T-Call V1.3 (ESP32 + SIM800L) : décommenter CARTE_TCALL plus bas, choisir
+ *  "ESP32 Dev Module". Le modem occupe 4, 5, 23, 26, 27 : il reste éteint.
+ *    pH 34, Redox 32, DS18B20 14, débit 33, relais pH- 25, pH+ 18, chlore 19.
  *
  *  SÉCURITÉS DE DOSAGE
  *    - aucun dosage tant que le mode automatique n'est pas activé dans l'appli ;
@@ -47,6 +54,9 @@
 #include <LittleFS.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <ESPmDNS.h>
+#include <lwip/sockets.h>
+#include <mbedtls/sha256.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <OneWire.h>
@@ -56,7 +66,10 @@
 #define ENABLE_SMTP
 #include <ReadyMail.h>
 
-#define FW_VERSION "3.1"
+#define FW_VERSION "3.3"
+
+// Carte TTGO T-Call V1.3 : enlever les deux barres de la ligne suivante.
+//#define CARTE_TCALL
 
 // ---------------------------------------------------------------------------
 //  Broches
@@ -64,6 +77,10 @@
 #if defined(ARDUINO_NANO_ESP32)
 const int PIN_PH = A0, PIN_RX = A2, PIN_DS18B20 = D4, PIN_FLOW = D2;
 const int PIN_RELAY[3] = { D13, D12, D7 };
+#elif defined(CARTE_TCALL)
+const int PIN_PH = 34, PIN_RX = 32, PIN_DS18B20 = 14, PIN_FLOW = 33;
+const int PIN_RELAY[3] = { 25, 18, 19 };
+const int PIN_MODEM_ALIM = 23;            // LOW = modem SIM800L éteint
 #else
 const int PIN_PH = 34, PIN_RX = 32, PIN_DS18B20 = 4, PIN_FLOW = 33;
 const int PIN_RELAY[3] = { 25, 26, 27 };
@@ -121,7 +138,15 @@ Config cfg;
 State  st;
 Preferences prefs;
 
-struct NetCfg { String ssid, wpwd, to, from, fpwd, host; int port; } net;
+struct NetCfg { String ssid, wpwd, to, from, fpwd, host, smsUser, smsKey; int port; } net;
+String pushTopic; bool pushOn = false;   // canal ntfy, tiré au hasard : le connaître suffit pour lire les alertes
+String linkKey;                 // clé de la liaison Wi-Fi, tirée au hasard, donnée à l'appli par Bluetooth
+
+String randomHex(int bytes) {
+  String o; char b[3];
+  for (int i = 0; i < bytes; i++) { snprintf(b, sizeof(b), "%02x", (unsigned)(esp_random() & 0xFF)); o += b; }
+  return o;
+}
 
 void defaultConfig() {
   memset(&cfg, 0, sizeof(cfg));
@@ -160,6 +185,9 @@ void loadAll() {
   net.to   = prefs.getString("to", "");   net.from = prefs.getString("from", "");
   net.fpwd = prefs.getString("fpwd", ""); net.host = prefs.getString("host", "smtp.gmail.com");
   net.port = prefs.getInt("port", 465);
+  net.smsUser = prefs.getString("smsu", ""); net.smsKey = prefs.getString("smsk", "");
+  linkKey = prefs.getString("lkey", "");
+  pushTopic = prefs.getString("ptop", ""); pushOn = prefs.getString("pon", "") == "1";
 }
 
 // ---------------------------------------------------------------------------
@@ -255,9 +283,84 @@ class CmdCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* c) override { auto v = c->getValue(); enqueueCommand(v.c_str(), v.length()); }
 };
 
+// ---------------------------------------------------------------------------
+//  Wi-Fi local — mêmes messages JSON que le Bluetooth, un par ligne.
+//  L'appli prouve qu'elle connaît la clé : SHA-256(clé + nombre tiré au hasard).
+// ---------------------------------------------------------------------------
+const uint16_t TCP_PORT = 4210;
+WiFiServer tcpServer(TCP_PORT);
+WiFiClient tcp, tcpNew;            // liaison active, et candidate pas encore reconnue
+bool tcpOk = false, tcpNewOn = false, tcpUp = false;
+String tcpLine, tcpNewLine, tcpNonce;
+uint32_t tcpRx = 0, tcpNewAt = 0;
+
+bool linkUp() { return deviceConnected || tcpOk; }
+
+/// Envoi sans jamais bloquer la boucle plus de 300 ms : un téléphone parti ne doit pas gêner la régulation.
+bool tcpWrite(WiFiClient& c, const String& s) {
+  String t = s + "\n";
+  size_t done = 0; uint32_t t0 = millis(); int fd = c.fd();
+  if (fd < 0) return false;
+  while (done < t.length()) {
+    int n = lwip_send(fd, t.c_str() + done, t.length() - done, MSG_DONTWAIT);
+    if (n > 0) done += n;
+    else if (millis() - t0 > 300) return false;
+    else delay(5);
+  }
+  return true;
+}
+void tcpClose() { tcp.stop(); tcpOk = false; tcpLine = ""; }
+String sha256Hex(const String& s) {
+  uint8_t h[32]; String o; char b[3];
+  mbedtls_sha256((const unsigned char*)s.c_str(), s.length(), h, 0);
+  for (int i = 0; i < 32; i++) { snprintf(b, sizeof(b), "%02x", h[i]); o += b; }
+  return o;
+}
+/// Lit une ligne complète ; trop longue = liaison refusée (retourne -1).
+int tcpReadLine(WiFiClient& c, String& line, size_t maxLen) {
+  for (int k = 0; k < 700 && c.available() > 0; k++) {
+    int b = c.read();
+    if (b < 0) return 0;
+    if (b == '\n') return 1;
+    if (line.length() >= maxLen) return -1;
+    if (b != '\r') line += (char)b;
+  }
+  return 0;
+}
+void tcpStep() {
+  uint32_t now = millis();
+  if (WiFi.status() == WL_CONNECTED && !tcpUp) {
+    tcpUp = true; tcpServer.begin();
+    if (MDNS.begin("mysmartpool")) MDNS.addService("mysmartpool", "tcp", TCP_PORT);
+    Serial.println("Wi-Fi : adresse " + WiFi.localIP().toString());
+  }
+  if (!tcpUp) return;
+  WiFiClient c = tcpServer.available();
+  if (c) {
+    tcpNew = c; tcpNewOn = true; tcpNewAt = now; tcpNewLine = ""; tcpNonce = randomHex(16);
+    if (!tcpWrite(tcpNew, "{\"hello\":\"MySmartPool\",\"nonce\":\"" + tcpNonce + "\"}")) { tcpNew.stop(); tcpNewOn = false; }
+  }
+  if (tcpNewOn) {
+    int r = tcpReadLine(tcpNew, tcpNewLine, 120);
+    if (r == 1) {
+      bool good = linkKey.length() == 32 && tcpNewLine == "{\"auth\":\"" + sha256Hex(linkKey + tcpNonce) + "\"}";
+      tcpWrite(tcpNew, good ? "{\"auth\":\"ok\"}" : "{\"auth\":\"no\"}");
+      if (good) { if (tcpOk) tcpWrite(tcp, "{\"auth\":\"pris\"}"); tcpClose(); tcp = tcpNew; tcpOk = true; tcpRx = now; tcpNew = WiFiClient(); }
+      else tcpNew.stop();
+      tcpNewOn = false;
+    } else if (r < 0 || now - tcpNewAt > 5000) { tcpNew.stop(); tcpNewOn = false; }
+  }
+  if (!tcpOk) return;
+  int r = tcpReadLine(tcp, tcpLine, 600);
+  if (r != 0) tcpRx = now;
+  if (r == 1) { enqueueCommand(tcpLine.c_str(), tcpLine.length()); tcpLine = ""; }
+  if (r < 0 || now - tcpRx > 40000 || !tcp.connected()) tcpClose();   // l'appli envoie un « ping » toutes les 10 s
+}
+
 /// Envoie un message JSON. S'il dépasse la taille négociée avec le téléphone
 /// (certains restent à 20 octets), il part en morceaux que l'appli recolle.
 void sendJson(const String& s) {
+  if (tcpOk && !tcpWrite(tcp, s)) tcpClose();
   if (!deviceConnected) return;
   uint16_t mtu = bleServer->getPeerMTU(bleServer->getConnId());
   if (mtu < 23) mtu = 23;
@@ -433,8 +536,60 @@ bool sendViaSmtp(const NetCfg& c, const Mail& m) {
   smtp.stop();
   return ok;
 }
+// ---------------------------------------------------------------------------
+//  SMS — service gratuit de Free Mobile vers le téléphone de l'abonné
+// ---------------------------------------------------------------------------
+struct Sms { String text; uint8_t tries; };
+QueueHandle_t smsQueue;
+volatile int smsResult = 0;        // 0 = aucun envoi, 1 = envoyé, sinon code d'erreur HTTP
+
+String urlEncode(const String& s) {
+  String o; char b[4];
+  for (size_t i = 0; i < s.length(); i++) {
+    uint8_t c = s[i];
+    if (isalnum(c) || c == '-' || c == '_' || c == '.') o += (char)c;
+    else { snprintf(b, sizeof(b), "%%%02X", c); o += b; }
+  }
+  return o;
+}
+bool queueSms(const String& text) {
+  if (net.ssid.length() == 0 || net.smsUser.length() == 0 || net.smsKey.length() == 0) return false;
+  Sms* m = new Sms{ text, 0 };
+  if (xQueueSend(smsQueue, &m, 0) != pdTRUE) { delete m; return false; }
+  return true;
+}
+// Notifications : service public gratuit ntfy.sh, reçu par l'appli ntfy du téléphone
+struct Push { String title, body; uint8_t tries; };
+QueueHandle_t pushQueue;
+volatile int pushResult = 0;       // 0 = aucun envoi, 1 = envoyée, sinon code d'erreur HTTP
+bool queuePush(const String& title, const String& body) {
+  if (!pushOn || net.ssid.length() == 0) return false;
+  Push* m = new Push{ title, body, 0 };
+  if (xQueueSend(pushQueue, &m, 0) != pdTRUE) { delete m; return false; }
+  return true;
+}
+int sendPush(const Push& m) {
+  WiFiClientSecure client; client.setInsecure();
+  HTTPClient https; https.setTimeout(10000);
+  String url = "https://ntfy.sh/" + pushTopic;
+  if (!https.begin(client, url)) return -1;
+  https.addHeader("Title", m.title); https.addHeader("Priority", "high"); https.addHeader("Tags", "droplet");
+  int code = https.POST(m.body); https.end();
+  Serial.printf("Notification : code HTTP %d\n", code);
+  return code;
+}
+int sendSms(const NetCfg& c, const String& text) {
+  WiFiClientSecure client; client.setInsecure();
+  HTTPClient https; https.setTimeout(10000);
+  String url = "https://smsapi.free-mobile.fr/sendmsg?user=" + urlEncode(c.smsUser) + "&pass=" + urlEncode(c.smsKey) + "&msg=" + urlEncode(text);
+  if (!https.begin(client, url)) return -1;
+  int code = https.GET(); https.end();
+  Serial.printf("SMS : code HTTP %d\n", code);
+  return code;
+}
+
 void netTask(void*) {
-  uint32_t lastTry = 0; bool was = false; uint32_t retryAt = 0; Mail* pending = nullptr;
+  uint32_t lastTry = 0; bool was = false; uint32_t retryAt = 0; Mail* pending = nullptr; Sms* sms = nullptr; uint32_t smsAt = 0; Push* push = nullptr; uint32_t pushAt = 0;
   for (;;) {
     NetCfg c = netCopy();
     bool up = WiFi.status() == WL_CONNECTED;
@@ -443,6 +598,20 @@ void netTask(void*) {
     if (c.ssid.length() && (wifiKick || (!up && millis() - lastTry > 60000))) {
       wifiKick = false; lastTry = millis();
       WiFi.mode(WIFI_STA); WiFi.disconnect(); WiFi.begin(c.ssid.c_str(), c.wpwd.c_str());
+    }
+    if (!push) xQueueReceive(pushQueue, &push, 0);
+    if (push && up && (push->tries == 0 || (int32_t)(millis() - pushAt) >= 0)) {
+      int code = sendPush(*push);
+      pushResult = code == 200 ? 1 : code;
+      if (code == 200 || ++push->tries >= 30) { delete push; push = nullptr; }   // internet coupé : nouvel essai pendant 1 h
+      else pushAt = millis() + 120000;
+    }
+    if (!sms) xQueueReceive(smsQueue, &sms, 0);
+    if (sms && up && (sms->tries == 0 || (int32_t)(millis() - smsAt) >= 0)) {
+      int code = sendSms(c, sms->text);
+      smsResult = code == 200 ? 1 : code;
+      if (code == 200 || code == 400 || code == 403 || ++sms->tries >= 5) { delete sms; sms = nullptr; }   // 400 / 403 : réglage à corriger
+      else smsAt = millis() + 120000;
     }
     if (!pending) xQueueReceive(mailQueue, &pending, 0);
     if (pending && up && timeValid() && (pending->tries == 0 || (int32_t)(millis() - retryAt) >= 0)) {
@@ -470,7 +639,7 @@ const char* const ALERT_TEXT[A_COUNT] = { "pH trop haut", "pH trop bas", "Redox 
   "pH- : doses sans effet, dosage bloque", "pH+ : doses sans effet, dosage bloque", "Chlore : doses sans effet, dosage bloque",
   "pH- : maximum du jour atteint", "pH+ : maximum du jour atteint", "Chlore : maximum du jour atteint",
   "Plus de circulation d'eau pendant une injection" };
-bool alertOn[A_COUNT]; bool alertMailed[A_COUNT]; uint32_t alertMailAt[A_COUNT];
+bool alertOn[A_COUNT]; bool alertMailed[A_COUNT]; uint32_t alertMailAt[A_COUNT]; bool alertSent[A_COUNT]; uint32_t alertSmsAt[A_COUNT]; bool alertPushed[A_COUNT]; uint32_t alertPushAt[A_COUNT];
 struct AlertLog { uint32_t ts; uint8_t id; float v; } alertLog[20]; uint8_t alertN = 0, alertPos = 0;
 
 void setAlert(AlertId id, bool on, float value) {
@@ -483,6 +652,17 @@ void setAlert(AlertId id, bool on, float value) {
   Serial.printf("ALERTE %s (%.2f)\n", ALERT_KEY[id], value);
   if (!cfg.alerts) return;
   sendResponse("alert", true, "\"type\":\"" + String(ALERT_KEY[id]) + "\",\"value\":" + num(value, 2) + ",\"ts\":" + String(ts));
+  if (!alertPushed[id] || millis() - alertPushAt[id] > MAIL_REPEAT_MS) {
+    String t = id >= A_TANK0 && id <= A_TANK2 ? "Reste environ " + num(value, 0) + " mL, pense a recharger.\n" : String("");
+    t += "pH " + num(phP.value, 2) + ", Redox " + num(rxP.value, 0) + " mV, eau " + num(waterTemp, 1) + " C";
+    if (queuePush(ALERT_TEXT[id], t)) { alertPushed[id] = true; alertPushAt[id] = millis(); }
+  }
+  if (!alertSent[id] || millis() - alertSmsAt[id] > MAIL_REPEAT_MS) {
+    String t = "MySmartPool : " + String(ALERT_TEXT[id]) + ".";
+    if (id >= A_TANK0 && id <= A_TANK2) t += " Reste environ " + num(value, 0) + " mL, pense a recharger.";
+    t += " pH " + num(phP.value, 2) + ", Redox " + num(rxP.value, 0) + " mV.";
+    if (queueSms(t)) { alertSent[id] = true; alertSmsAt[id] = millis(); }
+  }
   if (!alertMailed[id] || millis() - alertMailAt[id] > MAIL_REPEAT_MS) {
     String body = String(ALERT_TEXT[id]) + ".\n\npH : " + num(phP.value, 2) + "\nRedox : " + num(rxP.value, 0)
                 + " mV\nEau : " + num(waterTemp, 1) + " C\n";
@@ -574,7 +754,7 @@ void startSync(bool v2) {
 }
 void stepSync() {     // quelques mesures à chaque tour : la régulation continue
   if (!syncing) return;
-  if (!deviceConnected) { endSync(); syncCount = 0; return; }
+  if (!linkUp()) { endSync(); syncCount = 0; return; }
   for (int k = 0; k < 4 && syncLeft; k++) {
     Rec b[13]; uint32_t want = syncV2 ? (syncLeft < 13 ? syncLeft : 13) : 1;
     int got = syncFile.read((uint8_t*)b, want * sizeof(Rec));
@@ -759,7 +939,7 @@ void sendStatus() {
     + ",\"rem\":" + arr(st.remain[0], st.remain[1], st.remain[2], 0)
     + ",\"cal_ph\":" + String(cfg.ph.pts) + ",\"cal_rx\":" + String(cfg.rx.pts) + ",\"cd_ph\":" + String(cfg.ph.date) + ",\"cd_rx\":" + String(cfg.rx.date)
     + ",\"flow\":" + (flowOk() ? "true" : "false") + ",\"wifi\":" + (WiFi.status() == WL_CONNECTED ? "true" : "false")
-    + ",\"mail\":" + String(mailResult) + ",\"time\":" + (timeValid() ? "true" : "false")
+    + ",\"mail\":" + String(mailResult) + ",\"sms\":" + String(smsResult) + ",\"push\":" + String(pushResult) + ",\"time\":" + (timeValid() ? "true" : "false")
     + ",\"log\":" + String(logCount()) + ",\"heap\":" + String(ESP.getFreeHeap()));
 }
 void sendConfig() {
@@ -768,7 +948,9 @@ void sendConfig() {
     + ",\"ph_low\":" + String(cfg.phLow, 2) + ",\"ph_high\":" + String(cfg.phHigh, 2) + ",\"redox_low\":" + String(cfg.rxLow, 0) + ",\"redox_high\":" + String(cfg.rxHigh, 0)
     + ",\"minutes\":" + String(cfg.intervalMin) + ",\"mix\":" + String(cfg.mixMin) + ",\"maxs\":" + String(cfg.maxDaySec) + ",\"vol\":" + String(cfg.volume, 1)
     + ",\"rate\":" + arr(cfg.rate[0], cfg.rate[1], cfg.rate[2], 2) + ",\"flow\":" + arr(cfg.flow[0], cfg.flow[1], cfg.flow[2], 1) + ",\"tank\":" + arr(cfg.tank[0], cfg.tank[1], cfg.tank[2], 0)
-    + ",\"ssid\":\"" + jsonEsc(net.ssid) + "\",\"to\":\"" + jsonEsc(net.to) + "\",\"from\":\"" + jsonEsc(net.from) + "\",\"host\":\"" + jsonEsc(net.host) + "\",\"port\":" + String(net.port));
+    + ",\"ssid\":\"" + jsonEsc(net.ssid) + "\",\"to\":\"" + jsonEsc(net.to) + "\",\"from\":\"" + jsonEsc(net.from) + "\",\"host\":\"" + jsonEsc(net.host) + "\",\"port\":" + String(net.port)
+    + ",\"push_on\":" + (pushOn ? "true" : "false") + ",\"topic\":\"" + pushTopic + "\""
+    + ",\"smsu\":\"" + jsonEsc(net.smsUser) + "\",\"ip\":\"" + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("")) + "\",\"lport\":" + String(TCP_PORT) + ",\"lkey\":\"" + linkKey + "\"");
 }
 void sendAlerts() {
   for (int k = 0; k < alertN; k++) {
@@ -792,6 +974,7 @@ int pumpIndex(const String& s) { for (int i = 0; i < 3; i++) if (s == PUMP_NAME[
 // ---------------------------------------------------------------------------
 void handleCommand(const String& j) {
   String cmd = jsonString(j, "cmd");
+  if (cmd == "ping") return sendResponse(cmd, true);
   Serial.println("CMD " + cmd);
 
   if (cmd == "stop") { cfg.autoMode = false; stopPumps(); saveConfig(); sendResponse(cmd, true); }
@@ -856,7 +1039,7 @@ void handleCommand(const String& j) {
     sendResponse(cmd, true, "\"probe\":\"" + String(PUMP_NAME[p]) + "\"");
   }
   else if (cmd == "set_network") {
-    NetCfg c;
+    NetCfg c = net;
     c.ssid = jsonString(j, "ssid"); c.to = jsonString(j, "to"); c.from = jsonString(j, "from"); c.host = jsonString(j, "host");
     double port = jsonNumber(j, "port"); c.port = port > 0 && port < 65536 ? (int)port : 465;
     // Mot de passe absent du message = inchangé
@@ -867,6 +1050,15 @@ void handleCommand(const String& j) {
     prefs.putString("from", c.from); prefs.putString("fpwd", c.fpwd); prefs.putString("host", c.host); prefs.putInt("port", c.port);
     wifiKick = true; sendResponse(cmd, true);
   }
+  else if (cmd == "set_push") { pushOn = jsonBool(j, "on"); prefs.putString("pon", pushOn ? "1" : "0"); sendResponse(cmd, true); }
+  else if (cmd == "test_push") { if (queuePush("MySmartPool", "Notification de test : les alertes arriveront ici.")) sendResponse(cmd, true); else sendError(cmd, "push_non_configure"); }
+  else if (cmd == "set_sms") {
+    String u = jsonString(j, "user"), k = jsonHas(j, "key") ? jsonString(j, "key") : net.smsKey;
+    if (u.length() > 40 || k.length() > 60) return sendError(cmd, "parametre");
+    xSemaphoreTake(netMutex, portMAX_DELAY); net.smsUser = u; net.smsKey = k; xSemaphoreGive(netMutex);
+    prefs.putString("smsu", u); prefs.putString("smsk", k); sendResponse(cmd, true);
+  }
+  else if (cmd == "test_sms") { if (queueSms("MySmartPool : SMS de test, les alertes arriveront ici.")) sendResponse(cmd, true); else sendError(cmd, "sms_non_configure"); }
   else if (cmd == "send_report_now") { if (sendReport()) sendResponse(cmd, true); else sendError(cmd, "reseau_non_configure"); }
   else if (cmd == "token_start") { tokenBuffer = ""; sendResponse(cmd, true); }
   else if (cmd == "token_chunk") { if (tokenBuffer.length() < 6000) tokenBuffer += jsonString(j, "data"); }
@@ -917,6 +1109,9 @@ void handleCommand(const String& j) {
 void setup() {
   // Relais coupés avant toute autre chose, sans impulsion au démarrage.
   for (int i = 0; i < 3; i++) { pinMode(PIN_RELAY[i], INPUT_PULLUP); digitalWrite(PIN_RELAY[i], RELAY_OFF); pinMode(PIN_RELAY[i], OUTPUT); digitalWrite(PIN_RELAY[i], RELAY_OFF); }
+#if defined(CARTE_TCALL)
+  pinMode(PIN_MODEM_ALIM, OUTPUT); digitalWrite(PIN_MODEM_ALIM, LOW);
+#endif
   pinMode(PIN_FLOW, INPUT_PULLUP);
   Serial.begin(115200);
   Serial.printf("\nMySmartPool " FW_VERSION " (cause du redemarrage : %d)\n", (int)esp_reset_reason());
@@ -931,6 +1126,8 @@ void setup() {
 
   cmdQueue = xQueueCreate(16, sizeof(char*));
   mailQueue = xQueueCreate(6, sizeof(Mail*));
+  smsQueue = xQueueCreate(6, sizeof(Sms*));
+  pushQueue = xQueueCreate(6, sizeof(Push*));
   netMutex = xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(pumpTask, "pompes", 3072, nullptr, 10, nullptr, 1);
 
@@ -954,6 +1151,8 @@ void setup() {
   adv->addServiceUUID(SVC_UUID); adv->setScanResponse(true);
   BLEDevice::startAdvertising();
 
+  if (pushTopic.length() != 28) { pushTopic = "msp-" + randomHex(12); prefs.putString("ptop", pushTopic); }
+  if (linkKey.length() != 32) { linkKey = randomHex(16); prefs.putString("lkey", linkKey); }   // radio active : vrai hasard
   xTaskCreatePinnedToCore(netTask, "reseau", 12288, nullptr, 1, nullptr, 0);
   enableLoopWDT();                  // boucle bloquée = redémarrage, donc relais au repos
   Serial.println("Pret.");
@@ -964,7 +1163,7 @@ void setup() {
 // ---------------------------------------------------------------------------
 void loop() {
   static uint32_t t1s = 0, t10s = 0, tAdv = 0, tSave = 0;
-  static bool wasConnected = false; static String line;
+  static bool wasConnected = false, wasLinked = false; static String line;
   uint32_t now = millis();
 
   char* raw;
@@ -975,7 +1174,10 @@ void loop() {
     else if (line.length() < 600) line += c;
   }
 
-  if (wasConnected && !deviceConnected) { liveOn = false; tAdv = now - 2000; }
+  tcpStep();
+  if (wasLinked && !linkUp()) liveOn = false;
+  wasLinked = linkUp();
+  if (wasConnected && !deviceConnected) tAdv = now - 2000;
   wasConnected = deviceConnected;
   if (!deviceConnected && now - tAdv > 3000) { tAdv = now; BLEDevice::startAdvertising(); }
 

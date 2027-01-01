@@ -5,12 +5,12 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&a
 const nf = (v, d = 0) => v == null || isNaN(v) ? '–' : Number(v).toLocaleString('fr-FR', { minimumFractionDigits: d, maximumFractionDigits: d });
 const store = { get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* stockage plein */ } } };
 const S = {
-  conn: 'off', demo: false, found: [], live: null, liveAt: 0, status: null, lastSync: 0, syncing: false, syncRx: 0, fg: true, tries: 0,
+  conn: 'off', via: '', wifi: store.get('wifi', null), demo: false, found: [], live: null, liveAt: 0, status: null, lastSync: 0, syncing: false, syncRx: 0, fg: true, tries: 0,
   config: store.get('config', null), addr: store.get('addr', null), alerts: store.get('alerts', []), seen: store.get('seen', 0),
   hist: [], keys: new Set(), unit: store.get('unit', 'C'), pending: store.get('pending', {})
 };
 const PUMPS = ['ph_minus', 'ph_plus', 'chlore'], PUMP_FR = ['pH−', 'pH+', 'Chlore'];
-const DEF = { ph_low: 7.4, ph_high: 7.9, redox_low: 470, redox_high: 780, minutes: 1, alerts: true, flow_en: false, mix: 10, maxs: 300, vol: 60, rate: [10, 10, 15], flow: [80, 80, 80], tank: [5000, 5000, 5000], ssid: '', to: '', from: '' };
+const DEF = { ph_low: 7.4, ph_high: 7.9, redox_low: 470, redox_high: 780, minutes: 1, alerts: true, flow_en: false, mix: 10, maxs: 300, vol: 60, rate: [10, 10, 15], flow: [80, 80, 80], tank: [5000, 5000, 5000], ssid: '', to: '', from: '', smsu: '' };
 const cfg = () => Object.assign({}, DEF, S.config || {});
 
 // ---------------------------------------------------------------- Liaison carte
@@ -31,7 +31,7 @@ const ERR = {
   parametre: 'Valeur refusée par la carte : hors limites.', seuils: 'Seuils incohérents : laisse au moins 0,2 pH et 20 mV d’écart.',
   mode_auto: 'Coupe d’abord le dosage automatique.', pompe_occupee: 'Une pompe tourne déjà.', instable: 'La mesure bouge encore. Attends qu’elle se stabilise.',
   pente_anormale: 'Écart anormal entre les deux solutions : sonde usée, solutions inversées ou câblage à revoir.', points_identiques: 'Les deux solutions donnent la même tension : sonde ou câblage à vérifier.',
-  aucun_point: 'Aucun point enregistré.', reseau_non_configure: 'Règle d’abord le Wi-Fi et l’adresse email.', sans_wifi: 'Le Nano n’a pas de Wi-Fi : pas d’envoi d’email.', inconnue: 'Le firmware de la carte est trop ancien : installe la version 3.'
+  aucun_point: 'Aucun point enregistré.', reseau_non_configure: 'Règle d’abord le Wi-Fi et l’adresse email.', push_non_configure: 'Règle le Wi-Fi et active les notifications d’abord.', sms_non_configure: 'Règle d’abord le Wi-Fi, l’identifiant et la clé Free Mobile.', sans_wifi: 'Le Nano n’a pas de Wi-Fi : pas d’envoi d’email.', inconnue: 'Le firmware de la carte est trop ancien : installe la version 3.'
 };
 const errText = e => ERR[e && e.message] || 'Échec : ' + (e && e.message || 'inconnu');
 
@@ -42,14 +42,14 @@ window.onBleData = text => {
   if (m.resp === 'sync_request' && m.status === 'done') { finishSync(m.n); return; }
   if (m.resp === 'alert') { addAlert(m); return; }
   if (m.resp === 'dose') { toast('Injection ' + PUMP_FR[PUMPS.indexOf(m.p)] + ' : ' + nf(m.ms / 1000, 1) + ' s'); return; }
-  if (m.resp === 'status') { S.status = m; if (!S.demo) store.set('cal', { cal_ph: m.cal_ph, cal_rx: m.cal_rx, cd_ph: m.cd_ph, cd_rx: m.cd_rx }); if (m.log > 0 && Date.now() - S.lastSync > 60000) startSync(); refresh('status'); }
-  if (m.resp === 'config') { S.config = m; if (!S.demo) store.set('config', m); refresh('config'); }
+  if (m.resp === 'status') { S.status = m; if (!S.demo) store.set('cal', { cal_ph: m.cal_ph, cal_rx: m.cal_rx, cd_ph: m.cd_ph, cd_rx: m.cd_rx }); if (m.log > 0 && Date.now() - S.lastSync > 60000) startSync(); if (!S.demo && m.wifi && S.config && S.config.lkey && !S.config.ip) link.send({ cmd: 'get_config' }); refresh('status'); }
+  if (m.resp === 'config') { S.config = m; if (!S.demo) { store.set('config', m); if (m.ip && m.lkey) store.set('wifi', S.wifi = { ip: m.ip, port: m.lport, key: m.lkey }); } refresh('config'); }
   const w = waits[m.resp];
   if (w) { clearTimeout(w.t); delete waits[m.resp]; m.status === 'ok' ? w.ok(m) : w.no(new Error(m.why || 'erreur')); }
 };
 window.onBleState = json => {
   const { state, detail } = JSON.parse(json);
-  if (state === 'connected') { S.conn = 'on'; S.tries = 0; S.addr = detail; store.set('addr', detail); afterConnect(); }
+  if (state === 'connected') { S.conn = 'on'; S.via = 'ble'; S.tries = 0; S.addr = detail; store.set('addr', detail); afterConnect(); }
   else if (state === 'connecting') S.conn = 'wait';
   else if (state === 'scanning') { S.conn = 'scan'; S.found = []; }
   else if (state === 'scan_end') { if (S.conn === 'scan') S.conn = 'off'; }
@@ -60,13 +60,33 @@ window.onBleState = json => {
   }
   refresh('conn');
 };
+window.onNetState = json => {
+  const { state, detail } = JSON.parse(json);
+  if (state === 'connecting') S.conn = 'wait';
+  else if (state === 'connected') { S.conn = 'on'; S.via = 'wifi'; S.tries = 0; S.wifi = Object.assign({}, S.wifi, { ip: detail }); store.set('wifi', S.wifi); afterConnect(); }
+  else if (state === 'disconnected') {
+    const was = S.conn === 'on'; S.conn = 'off'; S.live = null; S.syncing = false; dropWaits();
+    if (detail === 'wifi_cle') { S.wifi = null; store.set('wifi', null); toast('Clé Wi-Fi refusée : reconnecte-toi une fois en Bluetooth.'); }
+    if (S.netAsked) { S.netAsked = false; if (!was) toast('Carte introuvable en Wi-Fi. Le téléphone est-il sur le Wi-Fi de la maison ?'); }
+    if (was) S.tries = 0;
+    if (detail === 'wifi_pris') { S.tries = 99; toast('Un autre téléphone s’est connecté à la carte.'); }
+    reconnectLater(was ? 1500 : 200);
+  }
+  refresh('conn');
+};
+/** Ouvre la liaison : Wi-Fi s'il est connu, sinon Bluetooth ; en cas d'échec on alterne. */
+function openLink(n) {
+  const w = S.wifi && S.wifi.key && native.connectWifi;
+  if (w && (n % 2 === 0 || !S.addr)) native.connectWifi(S.wifi.ip || '', S.wifi.port || 4210, S.wifi.key);
+  else if (S.addr) native.connect(S.addr);
+}
 window.onBleFound = json => { const d = JSON.parse(json); const i = S.found.findIndex(x => x.addr === d.addr); i < 0 ? S.found.push(d) : S.found[i] = d; refresh('conn'); };
-window.onForeground = v => { S.fg = v === 'true'; if (S.conn === 'on') link.send({ cmd: 'live', on: S.fg }); else if (S.fg && !S.demo && S.conn === 'off' && S.addr) { S.tries = 0; reconnectLater(300); } };
+window.onForeground = v => { S.fg = v === 'true'; if (S.conn === 'on') link.send({ cmd: 'live', on: S.fg }); else if (S.fg && !S.demo && S.conn === 'off' && (S.addr || S.wifi)) { S.tries = 0; reconnectLater(300); } };
 function dropWaits() { for (const k in waits) { clearTimeout(waits[k].t); waits[k].no(new Error('hors_ligne')); delete waits[k]; } }
 let recT;
 function reconnectLater(ms) {
-  clearTimeout(recT); if (!S.addr || !native || S.demo || !S.fg || S.tries > 8) return;
-  recT = setTimeout(() => { if (S.conn === 'off' && !S.demo && S.fg) { S.tries++; native.connect(S.addr); } }, ms || Math.min(30000, 3000 * (S.tries + 1)));
+  clearTimeout(recT); if (!(S.addr || S.wifi) || !native || S.demo || !S.fg || S.tries > 8) return;
+  recT = setTimeout(() => { if (S.conn === 'off' && !S.demo && S.fg) { S.conn = 'wait'; refresh('conn'); openLink(S.tries++); } }, ms || Math.min(30000, 3000 * (S.tries + 1)));
 }
 /** Réglages modifiés hors ligne : envoyés dès que la carte est là. */
 async function pushPending() {

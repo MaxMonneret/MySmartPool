@@ -1,5 +1,5 @@
 #include "mock/mock.h"
-uint64_t g_ms=0,g_unixms=0;time_t g_unix0=0;int g_pin[64],g_mode[64];float g_mv[64];std::map<std::string,std::vector<char>>g_nvs;std::map<std::string,std::string>g_fs;std::vector<std::string>g_notify;int g_mtu=247;float g_temp=24.5;
+uint64_t g_ms=0,g_unixms=0;time_t g_unix0=0;int g_pin[64],g_mode[64];float g_mv[64];std::map<std::string,std::vector<char>>g_nvs;std::map<std::string,std::string>g_fs;std::vector<std::string>g_notify;int g_mtu=247;float g_temp=24.5;int g_wifi=0,g_http=200;std::string g_url,g_body;
 #include "../firmware/MySmartPool_v3/MySmartPool_v3.ino"
 time_t sim_time(time_t*){return g_unix0?g_unix0+(g_ms-g_unixms)/1000:g_ms/1000;} int sim_settimeofday(const timeval*t,void*){g_unix0=t->tv_sec;g_unixms=g_ms;return 0;}
 bool ready=false;int fails=0,checks=0;double onMs[3];bool wasOn[3];uint64_t onAt[3];double longest=0;int starts[3];
@@ -56,4 +56,16 @@ int main(){
   cmd("{\"cmd\":\"sync_request\",\"v\":2}");run(120);char b[64];snprintf(b,64,"{\"cmd\":\"sync_ack\",\"n\":%u}",syncCount);cmd(b);CHECK(logCount()<3,"bon compte : journal purge");
   // mots de passe avec guillemets
   cmd("{\"cmd\":\"set_network\",\"ssid\":\"Box\",\"wpwd\":\"a\\\"b\\\\c,\\\"to\\\":x\",\"to\":\"m@x.fr\",\"from\":\"f@x.fr\",\"host\":\"smtp.gmail.com\",\"port\":465}");CHECK(net.wpwd=="a\"b\\c,\"to\":x"&&net.to=="m@x.fr","mot de passe avec guillemets conserve");
+  // SMS
+  clr();cmd("{\"cmd\":\"test_sms\"}");CHECK(rx("sms_non_configure").size(),"SMS refuse tant qu'il n'est pas regle");
+  cmd("{\"cmd\":\"set_sms\",\"user\":\"12345678\",\"key\":\"abcDEF\"}");cmd("{\"cmd\":\"set_network\",\"ssid\":\"Box\",\"to\":\"\",\"from\":\"\",\"host\":\"smtp.gmail.com\",\"port\":465}");CHECK(net.smsUser=="12345678"&&net.smsKey=="abcDEF","reglage SMS garde quand on change le Wi-Fi");
+  smsQueue->d.clear();memset(alertOn,0,sizeof alertOn);memset(alertSent,0,sizeof alertSent);setAlert(A_TANK2,true,420);CHECK(smsQueue->d.size()==1,"bidon presque vide : un SMS, meme sans email");
+  {Sms*m=*(Sms**)smsQueue->d[0].data();printf("       %s\n",m->text.c_str());sendSms(net,m->text);CHECK(g_url.find("user=12345678&pass=abcDEF&msg=MySmartPool%20%3A%20Bidon%20chlore")!=std::string::npos,"adresse du service SMS correcte");}
+  setAlert(A_TANK2,false,0);setAlert(A_TANK2,true,410);CHECK(smsQueue->d.size()==1,"meme alerte repetee : pas de 2e SMS avant 6 h");
+  // Notifications
+  clr();cmd("{\"cmd\":\"test_push\"}");CHECK(rx("push_non_configure").size()&&pushQueue->d.empty(),"rien n'est envoye tant que les notifications sont coupees");
+  cmd("{\"cmd\":\"set_push\",\"on\":true}");setAlert(A_TANK0,false,0);memset(alertPushed,0,sizeof alertPushed);setAlert(A_TANK0,true,380);CHECK(pushQueue->d.size()==1,"bidon presque vide : une notification");
+  {Push*m=*(Push**)pushQueue->d[0].data();int c=sendPush(*m);printf("       %s | %s\n",m->title.c_str(),g_body.c_str());CHECK(c==200&&g_url=="https://ntfy.sh/"+(std::string)pushTopic&&pushTopic.length()==28&&g_body.find("380 mL")!=std::string::npos,"canal et texte corrects");}
+  setAlert(A_TANK0,false,0);setAlert(A_TANK0,true,370);CHECK(pushQueue->d.size()==1,"pas de 2e notification avant 6 h");
+  {String t=pushTopic;pushTopic="";pushOn=false;loadAll();CHECK(pushTopic==t&&pushOn,"canal conserve apres redemarrage");}
   printf("\n%d controles, %d echec(s)\n",checks,fails);return fails;}

@@ -83,8 +83,28 @@ struct BLEDevice{static void init(const char*){} static void setMTU(int){} stati
 // Réseau
 #define WL_CONNECTED 3
 #define WIFI_STA 1
-struct WiFiT{int status(){return 0;} void mode(int){} void disconnect(){} void begin(const char*,const char*){}}; static WiFiT WiFi;
-struct WiFiClientSecure{void setInsecure(){}}; struct HTTPClient{bool begin(WiFiClientSecure&,const char*){return false;} void addHeader(const char*,const String&){} int POST(const String&){return 0;} void end(){}};
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <memory>
+#include <random>
+#include <openssl/sha.h>
+#define lwip_send(fd,b,n,f) ::send(fd,b,n,(f)|MSG_NOSIGNAL)
+inline uint32_t esp_random(){static std::random_device d;return d();}
+inline void mbedtls_sha256(const unsigned char*d,size_t n,unsigned char*o,int){SHA256(d,n,o);}
+// Vraies prises réseau : la liaison Wi-Fi est testée pour de bon
+struct WiFiClient{struct S{int fd;~S(){::close(fd);}};std::shared_ptr<S>s;WiFiClient(){} WiFiClient(int f):s(new S{f}){} operator bool(){return (bool)s;} int fd(){return s?s->fd:-1;} void stop(){s.reset();}
+ int available(){int n=0;if(s)ioctl(s->fd,FIONREAD,&n);return n;} int read(){unsigned char c;return s&&::recv(s->fd,&c,1,MSG_DONTWAIT)==1?c:-1;}
+ bool connected(){if(!s)return false;char c;int n=::recv(s->fd,&c,1,MSG_PEEK|MSG_DONTWAIT);return n>0||(n<0&&(errno==EAGAIN||errno==EWOULDBLOCK));}};
+struct WiFiServer{int f=-1,p;WiFiServer(int q):p(q){} void begin(){f=socket(AF_INET,SOCK_STREAM,0);int o=1;setsockopt(f,SOL_SOCKET,SO_REUSEADDR,&o,sizeof o);sockaddr_in a{};a.sin_family=AF_INET;a.sin_port=htons(p);a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);if(bind(f,(sockaddr*)&a,sizeof a)||listen(f,4))perror("bind");fcntl(f,F_SETFL,O_NONBLOCK);} WiFiClient available(){int c=f<0?-1:accept(f,0,0);return c<0?WiFiClient():WiFiClient(c);}};
+struct MDNST{bool begin(const char*){return true;} void addService(const char*,const char*,int){}}; static MDNST MDNS;
+extern int g_wifi; struct IPA{String toString(){return "127.0.0.1";}};
+struct WiFiT{int status(){return g_wifi;} IPA localIP(){return IPA();} void mode(int){} void disconnect(){} void begin(const char*,const char*){}}; static WiFiT WiFi;
+struct WiFiClientSecure{void setInsecure(){}}; extern std::string g_url,g_body; extern int g_http; struct HTTPClient{bool begin(WiFiClientSecure&,const char*){return false;} void addHeader(const char*,const String&){} int POST(const String&b){g_body=b;return g_http;} void setTimeout(int){} bool begin(WiFiClientSecure&,const String&u){g_url=u;return true;} int GET(){return g_http;} void end(){}};
 struct SMTPStatus{String text;}; enum{readymail_auth_password,rfc822_from,rfc822_to,rfc822_subject};
 struct SMTPMessage{struct H{void add(int,const String&){}}headers;struct T{void body(const String&){}}text;uint32_t timestamp;};
 struct SMTPClient{SMTPClient(WiFiClientSecure&){} template<class F>void connect(const String&,int,F){} bool isConnected(){return false;} void authenticate(const String&,const String&,int){} bool isAuthenticated(){return false;} bool send(SMTPMessage&){return false;} void stop(){}};

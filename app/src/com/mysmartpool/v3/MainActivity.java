@@ -25,11 +25,18 @@ public class MainActivity extends Activity implements Ble.Listener {
     private static final int MAX_IMPORT = 40 * 1024 * 1024;
     private WebView web;
     private Ble ble;
+    private NetLink net;
     private String pendingSave;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         ble = new Ble(this, this);
+        net = new NetLink(new NetLink.Listener() {
+            @Override public void onState(String state, String detail) {
+                try { js("onNetState", new JSONObject().put("state", state).put("detail", detail).toString()); } catch (Exception e) { /* impossible */ }
+            }
+            @Override public void onData(String text) { js("onBleData", text); }
+        }, new Finder(this));
         web = new WebView(this);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -42,7 +49,7 @@ public class MainActivity extends Activity implements Ble.Listener {
     }
     @Override protected void onResume() { super.onResume(); web.onResume(); js("onForeground", "true"); }
     @Override protected void onPause() { js("onForeground", "false"); super.onPause(); }
-    @Override protected void onDestroy() { ble.disconnect(); web.destroy(); super.onDestroy(); }
+    @Override protected void onDestroy() { net.disconnect(); ble.disconnect(); web.destroy(); super.onDestroy(); }
     @Override public void onBackPressed() {
         web.evaluateJavascript("window.goBack&&goBack()", new android.webkit.ValueCallback<String>() {
             @Override public void onReceiveValue(String v) { if (!"true".equals(v)) moveTaskToBack(true); }
@@ -113,9 +120,10 @@ public class MainActivity extends Activity implements Ble.Listener {
     /** Fonctions appelées par la page. */
     class Bridge {
         @JavascriptInterface public void scan() { runOnUiThread(new Runnable() { @Override public void run() { startScan(); } }); }
-        @JavascriptInterface public void connect(final String addr) { runOnUiThread(new Runnable() { @Override public void run() { if (askPermissions()) ble.connect(addr); } }); }
-        @JavascriptInterface public void disconnect() { runOnUiThread(new Runnable() { @Override public void run() { ble.disconnect(); } }); }
-        @JavascriptInterface public boolean send(String json) { return ble.send(json); }
+        @JavascriptInterface public void connect(final String addr) { runOnUiThread(new Runnable() { @Override public void run() { net.disconnect(); if (askPermissions()) ble.connect(addr); } }); }
+        @JavascriptInterface public void disconnect() { runOnUiThread(new Runnable() { @Override public void run() { net.disconnect(); ble.disconnect(); } }); }
+        @JavascriptInterface public void connectWifi(final String host, final int port, final String key) { runOnUiThread(new Runnable() { @Override public void run() { ble.drop(); net.connect(host, port, key); } }); }
+        @JavascriptInterface public boolean send(String json) { return net.isReady() ? net.send(json) : ble.send(json); }
         @JavascriptInterface public synchronized boolean appendHistory(String lines) {
             try { FileOutputStream o = new FileOutputStream(history(), true); o.write(lines.getBytes("UTF-8")); o.getFD().sync(); o.close(); return true; }
             catch (Exception e) { return false; }
@@ -131,6 +139,14 @@ public class MainActivity extends Activity implements Ble.Listener {
         @JavascriptInterface public void openFile() { runOnUiThread(new Runnable() { @Override public void run() {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
             try { startActivityForResult(i, REQ_OPEN); } catch (Exception e) { js("onFile", "error"); }
+        } }); }
+        /** Ouvre le canal dans l'appli ntfy (ce qui abonne le téléphone), ou sa page du Play Store si elle manque. */
+        @JavascriptInterface public void openNtfy(final String topic) { runOnUiThread(new Runnable() { @Override public void run() {
+            if (!topic.matches("[A-Za-z0-9_-]{1,64}")) return;
+            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("ntfy://ntfy.sh/" + topic + "?display=MySmartPool"))); }
+            catch (Exception e) {
+                try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=io.heckel.ntfy"))); js("onNtfyMissing", ""); } catch (Exception x) { /* aucun navigateur */ }
+            }
         } }); }
         @JavascriptInterface public void keepScreenOn(final boolean on) { runOnUiThread(new Runnable() { @Override public void run() {
             if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);

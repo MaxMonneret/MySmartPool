@@ -4,7 +4,7 @@ const Demo = {
   s: null,
   start() {
     this.s = { ph: 7.98, rx: 640, t: 26.4, auto: false, pump: -1, until: 0, mix: 0, day: [0, 0, 0], rem: [3900, 4700, 620], cp: 2, cr: 2, cal: null, pts: [], tgt: null, k: 0,
-      cfg: { resp: 'config', status: 'ok', alerts: true, flow_en: false, dosing: true, ph_low: 7.4, ph_high: 7.9, redox_low: 470, redox_high: 780, minutes: 5, mix: 10, maxs: 300, vol: 60, rate: [10, 10, 15], flow: [80, 80, 80], tank: [5000, 5000, 5000], ssid: '', to: '', from: '', host: 'smtp.gmail.com', port: 465 } };
+      cfg: { resp: 'config', status: 'ok', alerts: true, flow_en: false, dosing: true, ph_low: 7.4, ph_high: 7.9, redox_low: 470, redox_high: 780, minutes: 5, mix: 10, maxs: 300, vol: 60, rate: [10, 10, 15], flow: [80, 80, 80], tank: [5000, 5000, 5000], ssid: '', to: '', from: '', host: 'smtp.gmail.com', port: 465, push_on: false, topic: 'msp-demo' } };
     S.demo = true; S.conn = 'on'; S.hist = []; S.keys = new Set(); S.alerts = []; S.config = null; S.status = null;
     const now = Math.floor(Date.now() / 1000), rows = [];
     for (let i = 8640; i > 0; i--) { const d = i / 288; rows.push([now - i * 300, +(7.62 + .2 * Math.sin(d * 1.3) + .08 * Math.sin(d * 6.28) + Math.random() * .03).toFixed(2), Math.round(650 - 70 * Math.sin(d * 1.1) + 18 * Math.sin(d * 6.28) + Math.random() * 8), +(25.5 + 1.4 * Math.sin(d * 6.28) + Math.sin(d * .4)).toFixed(1), 0]); }
@@ -36,6 +36,7 @@ const Demo = {
       case 'set_dosing': Object.assign(c, { dosing: true, vol: m.vol, rate: [m.phm, m.php, m.chl], flow: [m.fphm, m.fphp, m.fchl], tank: [m.tphm, m.tphp, m.tchl] }); ok(); break;
       case 'refill_tank': s.rem[PUMPS.indexOf(m.probe)] = c.tank[PUMPS.indexOf(m.probe)]; ok(); break;
       case 'set_network': Object.assign(c, { ssid: m.ssid, to: m.to, from: m.from, host: m.host, port: m.port }); ok(); break;
+      case 'set_push': c.push_on = m.on; ok(); break;
       case 'cal_start': s.cal = m.probe; s.pts = []; s.tgt = 1700; s.cur = 1300; ok({ probe: m.probe }); break; case 'cal_cancel': s.cal = null; s.tgt = null; ok(); break;
       case 'cal_point': if (Math.abs(s.tgt - s.cur) > 3) return no('instable'), true; s.pts.push(m.buffer); s.tgt = 2100; ok({ probe: m.probe, buffer: m.buffer, mv: Math.round(s.cur), n: s.pts.length }); break;
       case 'cal_save': s.cal = null; s.tgt = null; ok({ probe: m.probe, pts: 2 }); break; default: ok();
