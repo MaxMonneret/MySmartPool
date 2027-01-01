@@ -1,5 +1,5 @@
 #include "mock/mock.h"
-uint64_t g_ms=0,g_unixms=0;time_t g_unix0=0;int g_pin[64],g_mode[64];float g_mv[64];std::map<std::string,std::vector<char>>g_nvs;std::map<std::string,std::string>g_fs;std::vector<std::string>g_notify;int g_mtu=247;float g_temp=24.5;int g_wifi=0,g_http=200;std::string g_url,g_body;
+uint64_t g_ms=0,g_unixms=0;time_t g_unix0=0;int g_pin[64],g_mode[64];float g_mv[64];std::map<std::string,std::vector<char>>g_nvs;std::map<std::string,std::string>g_fs;std::vector<std::string>g_notify;int g_mtu=247;float g_temp=24.5;int g_wifi=0,g_http=200;std::string g_url,g_body;ModemSim g_modem;
 #include "../firmware/MySmartPool_v3/MySmartPool_v3.ino"
 time_t sim_time(time_t*){return g_unix0?g_unix0+(g_ms-g_unixms)/1000:g_ms/1000;} int sim_settimeofday(const timeval*t,void*){g_unix0=t->tv_sec;g_unixms=g_ms;return 0;}
 bool ready=false;int fails=0,checks=0;double onMs[3];bool wasOn[3];uint64_t onAt[3];double longest=0;int starts[3];
@@ -68,4 +68,7 @@ int main(){
   {Push*m=*(Push**)pushQueue->d[0].data();int c=sendPush(*m);printf("       %s | %s\n",m->title.c_str(),g_body.c_str());CHECK(c==200&&g_url=="https://ntfy.sh/"+(std::string)pushTopic&&pushTopic.length()==28&&g_body.find("380 mL")!=std::string::npos,"canal et texte corrects");}
   setAlert(A_TANK0,false,0);setAlert(A_TANK0,true,370);CHECK(pushQueue->d.size()==1,"pas de 2e notification avant 6 h");
   {String t=pushTopic;pushTopic="";pushOn=false;loadAll();CHECK(pushTopic==t&&pushOn,"canal conserve apres redemarrage");}
+#ifdef MODEM_4G
+  #include "modem.h"
+#endif
   printf("\n%d controles, %d echec(s)\n",checks,fails);return fails;}

@@ -1,3 +1,4 @@
+=== ESP32 DevKit
 OK     relais coupes au demarrage
 OK     aucune dose sans mode automatique
 OK     aucune dose sans etalonnage, meme en auto
@@ -53,8 +54,83 @@ OK     pas de 2e notification avant 6 h
 OK     canal conserve apres redemarrage
 
 47 controles, 0 echec(s)
+=== Carte 4G (modem simule)
+OK     relais coupes au demarrage
+OK     aucune dose sans mode automatique
+OK     aucune dose sans etalonnage, meme en auto
+OK     point refuse pendant que la mesure bouge
+OK     aucune dose pendant l'etalonnage (sonde dans pH 4)
+OK     etalonnages 2 points enregistres
+OK     pH lu a 0,05 pres
+OK     Redox lu a 5 mV pres
+OK     eau dans la plage : aucune dose en 2 h
+OK     panne reelle (Redox a 0,25 V, soit l'ancien -1400) : pas de chlore en 1 h
+OK     alerte sonde Redox envoyee
+OK     sonde Redox coupee ou saturee : pas de chlore
+OK     pH haut depuis 50 s : on attend
+OK     pH haut confirme : 1 dose d'acide
+OK     pas de 2e dose pendant le melange (10 min)
+OK     dose par defaut = 3,0 s
+OK     6 doses sans effet : blocage
+OK     alerte sans effet envoyee
+OK     une dose ne depasse jamais 30 s
+OK     maximum journalier de 300 s respecte
+OK     maximum atteint : injections arretees et alerte
+       pompe acide : 270 s injectees, compteur 300 s
+OK     compteur du jour conserve apres redemarrage
+OK     boucle bloquee 2 min : la pompe s'arrete quand meme a l'heure
+OK     pH et chlore hors plage : doses alternees
+OK     jamais deux pompes en meme temps
+OK     pompe arretee pendant la lecture des sondes : melange respecte
+OK     pas de circulation : aucune dose
+OK     circulation perdue pendant une dose : arret immediat
+OK     marche manuelle
+OK     STOP coupe la pompe et le mode auto
+OK     duree manuelle excessive refusee
+OK     seuils incoherents refuses
+       MTU 247 : 168 mesures, 168 recues
+OK     historique complet transfere
+       MTU 23 : 168 mesures, 168 recues
+OK     historique complet transfere
+OK     mauvais compte recu : rien n'est efface
+OK     bon compte : journal purge
+OK     mot de passe avec guillemets conserve
+OK     SMS refuse tant qu'il n'est pas regle
+OK     reglage SMS garde quand on change le Wi-Fi
+OK     bidon presque vide : un SMS, meme sans email
+       MySmartPool : Bidon chlore presque vide. Reste environ 420 mL, pense a recharger. pH 8.30, Redox 350 mV.
+OK     adresse du service SMS correcte
+OK     meme alerte repetee : pas de 2e SMS avant 6 h
+OK     rien n'est envoye tant que les notifications sont coupees
+OK     bidon presque vide : une notification
+       Bidon pH- presque vide | Reste environ 380 mL, pense a recharger.
+pH 8.30, Redox 350 mV, eau 24.5 C
+OK     canal et texte corrects
+OK     pas de 2e notification avant 6 h
+OK     canal conserve apres redemarrage
+OK     numeros remis au format international
+OK     numero incomplet refuse
+OK     SIM avec code : code PIN demande
+OK     mauvais code : un seul essai en 5 min, la SIM ne se bloque pas
+OK     bon code : reseau et signal lus
+OK     vieux SMS STOP efface au demarrage sans etre execute
+OK     heure du reseau convertie en UTC
+OK     SMS de test recu par les deux numeros
+OK     ETAT avec accent : reponse avec les mesures
+       pH 8.30, Redox 350 mV, eau 24.5 C. Dosage auto actif. Bidons pH-/pH+/Cl : 4.4/5.0/4.8 L
+OK     numero inconnu ou en-tete falsifie : ignore et efface
+OK     STOP : dosage coupe et confirme
+OK     aucune commande SMS ne peut demarrer une pompe
+OK     envoi refuse par le reseau : echec signale
+OK     alerte renvoyee apres l'echec
+       MySmartPool : Bidon chlore presque vide. Reste environ 400 mL, pense a recharger. pH 8.30, Redox 350 mV.
+OK     jamais plus de 30 SMS par jour
+OK     modem en panne pendant une marche : pompe coupee a l'heure
+OK     modem absent signale
 
-Liaison Wi-Fi :
+64 controles, 0 echec(s)
+
+=== Liaison Wi-Fi
 OK     mauvaise cle refusee
 OK     connexion Wi-Fi avec la bonne cle
 OK     etat de la carte recu

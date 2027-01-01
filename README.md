@@ -1,6 +1,6 @@
 # MySmartPool 3
 
-Régulation de piscine à monter soi-même : une carte ESP32 (ou un Arduino Nano avec un module HM-10) mesure le pH, le Redox et la température, pilote trois pompes doseuses et parle à une appli Android en Bluetooth ou, avec l’ESP32, par le Wi-Fi de la maison. Alertes dans l’appli, par notification (ntfy), par email, et par SMS avec une ligne Free Mobile.
+Régulation de piscine à monter soi-même : une carte ESP32 (ou un Arduino Nano avec un module HM-10) mesure le pH, le Redox et la température, pilote trois pompes doseuses et parle à une appli Android en Bluetooth ou, avec l’ESP32, par le Wi-Fi de la maison. Alertes dans l’appli, par notification (ntfy), par email, et par SMS avec la carte 4G LILYGO T-Call A7670E (ou une ligne Free Mobile).
 
 ## [Installer l'appli Android](https://maxmonneret.github.io/MySmartPool/)
 
@@ -13,6 +13,7 @@ Android 7 ou plus récent. Ouvre le lien sur le téléphone, autorise l'installa
 - [`docs/Guide_montage_et_essais.pdf`](docs/Guide_montage_et_essais.pdf) : montage illustré pas à pas, essais à cocher, produits
 - [`docs/Dossier_MySmartPool.pdf`](docs/Dossier_MySmartPool.pdf) : dossier technique et dépannage
 - [`firmware/MySmartPool_v3`](firmware/MySmartPool_v3) : code pour ESP32 DevKit, Arduino Nano ESP32 ou TTGO T-Call V1.3 ([câblage](schemas/schema_tcall.png), enlever les barres devant `#define CARTE_TCALL`)
+- Version 4G : même code, enlever les barres devant `#define CARTE_4G_V11` ou `CARTE_4G_V10` selon la carte ([câblage](schemas/schema_4g_a7670e.png), guide pages 17 et 18)
 - [`firmware/MySmartPool_Nano`](firmware/MySmartPool_Nano) : code pour Arduino Nano classique + HM-10 ([câblage](schemas/schema_nano_hm10.png))
 - [`schemas/`](schemas) : câblage de la carte, des pompes et du bassin
 - [`boitiers-3d/`](boitiers-3d) : boîtiers à imprimer (STL et STEP)
@@ -28,7 +29,7 @@ Nano : carte « Arduino Nano », fil D0 débranché pendant le téléversement. 
 
 ## État
 
-Prototype. Les firmwares passent 47 (ESP32) et 23 (Nano) contrôles en simulation, mais n'ont pas encore été validés sur une carte réelle, et la liaison Bluetooth reste à tester. Les cotes des modules électroniques dans les boîtiers sont estimées.
+Prototype. Les firmwares passent 47 (ESP32), 64 (ESP32 avec modem 4G simulé) et 23 (Nano) contrôles en simulation, mais n'ont pas encore été validés sur une carte réelle, et la liaison Bluetooth comme l'envoi de vrais SMS restent à tester. Les cotes des modules électroniques dans les boîtiers sont estimées.
 
 ## Sécurité
 

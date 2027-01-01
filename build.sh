@@ -18,5 +18,5 @@ P
 javac -nowarn -source 8 -target 8 -bootclasspath $J -d $O/cls $(find src -name '*.java') 2>&1 | grep -v "^Note\|^warning\|^[0-9]* warning" || true
 dalvik-exchange --dex --min-sdk-version=24 --output=$O/classes.dex $O/cls
 (cd $O && zip -q u.apk classes.dex); zipalign -f -p 4 $O/u.apk $O/a.apk
-apksigner sign --ks ../mysmartpool.keystore --ks-pass env:MSP_PASS --min-sdk-version 24 --out ../MySmartPool-3.4.apk $O/a.apk
-apksigner verify --verbose ../MySmartPool-3.4.apk | head -4; rm -f ../*.idsig; rm -rf $O
+apksigner sign --ks ../mysmartpool.keystore --ks-pass env:MSP_PASS --min-sdk-version 24 --out ../MySmartPool-3.5.apk $O/a.apk
+apksigner verify --verbose ../MySmartPool-3.5.apk | head -4; rm -f ../*.idsig; rm -rf $O

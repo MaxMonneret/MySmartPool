@@ -22,6 +22,7 @@ struct String : std::string {
   explicit String(unsigned short v):std::string(std::to_string(v)){} explicit String(short v):std::string(std::to_string(v)){} explicit String(uint8_t v):std::string(std::to_string(v)){}
   int indexOf(const String&s,int p=0)const{auto r=find(s,p);return r==npos?-1:(int)r;}
   bool startsWith(const char*s,int p=0)const{return compare(p,strlen(s),s)==0;}
+  String substring(int a,int b=-1)const{return String(substr(a,b<0?npos:b-a));}
   void trim(){while(size()&&isspace(back()))pop_back();while(size()&&isspace(front()))erase(0,1);}
   void replace(const char*a,const char*b){size_t p=0;while((p=find(a,p))!=npos){std::string::replace(p,strlen(a),b);p+=strlen(b);}}
 };
@@ -57,6 +58,10 @@ inline SemaphoreHandle_t xSemaphoreCreateMutex(){return new int;} inline void xS
 inline void xTaskCreatePinnedToCore(void(*)(void*),const char*,int,void*,int,void*,int){}
 inline void enableLoopWDT(){} inline void feedLoopWDT(){} inline int esp_reset_reason(){return 1;}
 struct SerialT{void begin(int){} template<class...A>void printf(const char*f,A...a){if(getenv("V")){::printf(f,a...);}} void println(const String&s){if(getenv("V"))puts(s.c_str());} int available(){return 0;} int read(){return -1;}}; static SerialT Serial;
+#define SERIAL_8N1 0
+// Modem simulé (tests/modem.h) : reçoit les commandes AT, répond comme un A7670E
+struct ModemSim{std::string in,out;void(*onByte)(ModemSim&,char)=nullptr;}; extern ModemSim g_modem;
+struct Serial1T{void begin(int,int,int,int){} int available(){return g_modem.out.size();} int read(){if(g_modem.out.empty())return -1;unsigned char c=g_modem.out[0];g_modem.out.erase(0,1);return c;} void write(int c){if(g_modem.onByte)g_modem.onByte(g_modem,(char)c);} void print(const String&s){for(char c:s)write(c);}}; static Serial1T Serial1;
 struct EspT{uint32_t getFreeHeap(){return 90000;}}; static EspT ESP;
 // heure simulée
 time_t sim_time(time_t*); int sim_settimeofday(const timeval*,void*);

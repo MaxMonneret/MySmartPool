@@ -1,6 +1,6 @@
 /*
  * ============================================================================
- *  MySmartPool v3.3 — Régulation pH / chlore de piscine, Bluetooth + Wi-Fi
+ *  MySmartPool v3.4 — Régulation pH / chlore de piscine, Bluetooth + Wi-Fi
  * ============================================================================
  *  CARTES : ESP32 DevKit (WROOM-32, 30 ou 38 broches)  -> "ESP32 Dev Module"
  *           Arduino Nano ESP32                         -> "Arduino Nano ESP32"
@@ -27,6 +27,11 @@
  *  TTGO T-Call V1.3 (ESP32 + SIM800L) : décommenter CARTE_TCALL plus bas, choisir
  *  "ESP32 Dev Module". Le modem occupe 4, 5, 23, 26, 27 : il reste éteint.
  *    pH 34, Redox 32, DS18B20 14, débit 33, relais pH- 25, pH+ 18, chlore 19.
+ *
+ *  LILYGO T-Call A7670E (ESP32 + modem 4G, SMS avec une carte SIM) : lire la version
+ *  imprimée sur la carte, décommenter CARTE_4G_V11 ou CARTE_4G_V10 plus bas.
+ *    pH 34, Redox 35, DS18B20 21, débit 22, relais pH- 18, pH+ 19, chlore 23.
+ *    SIM réservée à la carte : les SMS reçus sont lus puis effacés.
  *
  *  SÉCURITÉS DE DOSAGE
  *    - aucun dosage tant que le mode automatique n'est pas activé dans l'appli ;
@@ -66,10 +71,17 @@
 #define ENABLE_SMTP
 #include <ReadyMail.h>
 
-#define FW_VERSION "3.3"
+#define FW_VERSION "3.4"
 
 // Carte TTGO T-Call V1.3 : enlever les deux barres de la ligne suivante.
 //#define CARTE_TCALL
+
+// Carte 4G LILYGO T-Call A7670E : enlever les deux barres d'UNE seule de ces lignes.
+//#define CARTE_4G_V11      // « V1.1 » imprimé sur la carte
+//#define CARTE_4G_V10      // « V1.0 » imprimé sur la carte
+#if defined(CARTE_4G_V11) || defined(CARTE_4G_V10)
+#define MODEM_4G
+#endif
 
 // ---------------------------------------------------------------------------
 //  Broches
@@ -77,6 +89,15 @@
 #if defined(ARDUINO_NANO_ESP32)
 const int PIN_PH = A0, PIN_RX = A2, PIN_DS18B20 = D4, PIN_FLOW = D2;
 const int PIN_RELAY[3] = { D13, D12, D7 };
+#elif defined(MODEM_4G)
+const int PIN_PH = 34, PIN_RX = 35, PIN_DS18B20 = 21, PIN_FLOW = 22;   // libres sur les deux versions
+const int PIN_RELAY[3] = { 18, 19, 23 };
+const int PIN_M_KEY = 4;
+#if defined(CARTE_4G_V11)
+const int PIN_M_TX = 27, PIN_M_RX = 26, PIN_M_RESET = 5, PIN_M_DTR = 32;
+#else
+const int PIN_M_TX = 26, PIN_M_RX = 25, PIN_M_RESET = 27, PIN_M_DTR = 14;
+#endif
 #elif defined(CARTE_TCALL)
 const int PIN_PH = 34, PIN_RX = 32, PIN_DS18B20 = 14, PIN_FLOW = 33;
 const int PIN_RELAY[3] = { 25, 18, 19 };
@@ -588,6 +609,193 @@ int sendSms(const NetCfg& c, const String& text) {
   return code;
 }
 
+#if defined(MODEM_4G)
+// ---------------------------------------------------------------------------
+//  MODEM 4G — SMS avec la carte SIM, dans sa propre tâche
+//  Par SMS on peut demander l'état ou tout ARRÊTER, jamais démarrer une pompe :
+//  un numéro d'expéditeur se falsifie.
+// ---------------------------------------------------------------------------
+struct GsmCfg { String num[2], pin; } gsm;          // protégé par netMutex
+struct GsmMsg { String to, text; uint8_t tries; };
+struct GsmIn  { String from, text; };
+QueueHandle_t gsmQueue, gsmInQueue;
+const char* volatile gsmState = "demarrage";
+volatile int  gsmSignal = 0, gsmResult = 0;          // résultat : 0 aucun, 1 envoyé, 2 échec
+volatile uint32_t gsmClock = 0;                      // heure donnée par le réseau
+volatile bool gsmKick = false;
+String gsmOperator;                                  // protégé par netMutex
+const uint16_t GSM_MAX_PER_DAY = 30;                 // protège le forfait
+uint16_t gsmSent = 0; uint32_t gsmDayAt = 0;
+
+String cleanNumber(const String& s) {                // 06 12 34 56 78 -> +33612345678
+  String o;
+  for (size_t i = 0; i < s.length(); i++) if (isdigit((uint8_t)s[i]) || (s[i] == '+' && o.length() == 0)) o += s[i];
+  if (o.startsWith("00")) o = "+" + String(o.c_str() + 2);
+  else if (o.length() == 10 && o[0] == '0') o = "+33" + String(o.c_str() + 1);
+  return o;
+}
+bool sameNumber(const String& a, const String& b) {  // 9 derniers chiffres
+  return a.length() >= 9 && b.length() >= 9 && !strcmp(a.c_str() + a.length() - 9, b.c_str() + b.length() - 9);
+}
+bool queueGsm(const String& to, const String& text) {
+  if (to.length() < 10) return false;
+  GsmMsg* m = new GsmMsg{ to, text, 0 };
+  if (xQueueSend(gsmQueue, &m, 0) != pdTRUE) { delete m; return false; }
+  return true;
+}
+bool gsmAlert(const String& text) { bool a = queueGsm(gsm.num[0], text), b = queueGsm(gsm.num[1], text); return a || b; }
+
+/// Envoie une commande et attend la fin de la réponse. 1 = OK, 0 = erreur, -1 = pas de réponse.
+int atWait(String& r, uint32_t ms, bool prompt = false) {
+  uint32_t t0 = millis();
+  while (millis() - t0 < ms) {
+    while (Serial1.available()) { char c = Serial1.read(); if (r.length() < 2000) r += c; }
+    size_t n = r.length();
+    if (prompt && n >= 1 && r.indexOf("> ") >= 0) return 1;
+    if (n >= 6 && !strcmp(r.c_str() + n - 6, "\r\nOK\r\n")) return 1;
+    if (r.indexOf("\r\nERROR\r\n") >= 0 || r.indexOf("\r\n+CME ERROR") >= 0 || r.indexOf("\r\n+CMS ERROR") >= 0) { delay(50); return 0; }
+    delay(10);
+  }
+  return -1;
+}
+int at(const String& cmd, String& r, uint32_t ms = 3000) {
+  while (Serial1.available()) Serial1.read();
+  r = ""; Serial1.print(cmd + "\r");
+  return atWait(r, ms);
+}
+int at(const char* cmd, uint32_t ms = 3000) { String r; return at(String(cmd), r, ms); }
+int atField(const String& r, const char* tag, int k) {   // k-ième nombre après « +XXX: »
+  int i = r.indexOf(tag); if (i < 0) return -1;
+  const char* p = r.c_str() + i + strlen(tag);
+  while (k-- > 0) { p = strchr(p, ','); if (!p) return -1; p++; }
+  while (*p == ' ') p++;
+  return isdigit((uint8_t)*p) ? atoi(p) : -1;
+}
+String quoted(const String& r, int from, int k) {        // k-ième texte entre guillemets, sur la même ligne
+  String o; const char* p = r.c_str() + from;
+  for (int q = 0; *p && *p != '\r'; p++) { if (*p == '"') { if (++q > 2 * k + 1) break; } else if (q == 2 * k + 1) o += *p; }
+  return o;
+}
+void modemPower(bool reset) {
+  if (reset) { digitalWrite(PIN_M_RESET, LOW); delay(2600); digitalWrite(PIN_M_RESET, HIGH); delay(500); }
+  digitalWrite(PIN_M_KEY, LOW); delay(100); digitalWrite(PIN_M_KEY, HIGH); delay(100); digitalWrite(PIN_M_KEY, LOW);
+}
+bool modemSync(uint32_t ms) { uint32_t t0 = millis(); while (millis() - t0 < ms) if (at("AT", 500) == 1) return true; return false; }
+
+/// Retourne true quand le modem est prêt à chercher le réseau.
+bool modemInit() {
+  static uint8_t fails = 0;
+  if (!modemSync(2000)) { modemPower(fails > 0); if (!modemSync(20000)) { if (fails < 250) fails++; gsmState = "sans_modem"; return false; } }
+  fails = 0;
+  at("ATE0"); String r;
+  int ok = -1;
+  for (int i = 0; i < 10 && ok != 1; i++) { ok = at("AT+CPIN?", r); if (ok != 1) delay(1000); }   // la SIM met quelques secondes
+  if (ok != 1) { gsmState = "sans_sim"; return false; }
+  if (r.indexOf("SIM PUK") >= 0) { gsmState = "puk"; return false; }
+  if (r.indexOf("SIM PIN") >= 0) {
+    xSemaphoreTake(netMutex, portMAX_DELAY); String pin = gsm.pin; xSemaphoreGive(netMutex);
+    if (pin.length() < 4) { gsmState = "pin_requis"; return false; }
+    // Un code refusé n'est JAMAIS réessayé, même après un redémarrage : 3 erreurs bloquent la SIM.
+    if (prefs.getString("pinbad", "") == pin) { gsmState = "pin_refuse"; return false; }
+    prefs.putString("pinbad", pin);
+    if (at("AT+CPIN=\"" + pin + "\"", r, 10000) != 1) { gsmState = "pin_refuse"; return false; }
+    prefs.putString("pinbad", "");
+    delay(3000);
+  }
+  bool good = at("AT+CMGF=1") == 1;
+  at("AT+CSCS=\"GSM\""); at("AT+CTZU=1"); at("AT+COPS=3,0"); at("AT+CNMI=2,1");
+  gsmState = good ? "recherche" : "demarrage";
+  return good;
+}
+bool modemRegistered() {
+  String r; int a = -1, b = -1;
+  if (at("AT+CEREG?", r) == 1) a = atField(r, "+CEREG:", 1);
+  else if (r.length() == 0) return false;
+  if (at("AT+CREG?", r) == 1) b = atField(r, "+CREG:", 1);
+  bool ok = a == 1 || a == 5 || b == 1 || b == 5;
+  gsmState = ok ? "ok" : a == 3 || b == 3 ? "refuse" : "recherche";
+  if (at("AT+CSQ", r) == 1) { int q = atField(r, "+CSQ:", 0); gsmSignal = q >= 0 && q <= 31 ? q : 0; }
+  if (ok && at("AT+COPS?", r) == 1) { int i = r.indexOf("+COPS:"); String o = i < 0 ? String("") : quoted(r, i, 0); xSemaphoreTake(netMutex, portMAX_DELAY); gsmOperator = o; xSemaphoreGive(netMutex); }
+  return ok;
+}
+void modemClock() {                                  // +CCLK: "27/01/01,20:15:30+04" (quarts d'heure)
+  String r; if (at("AT+CCLK?", r) != 1) return;
+  int i = r.indexOf("+CCLK:"); if (i < 0) return;
+  String q = quoted(r, i, 0); int Y, M, D, h, m, s, z = 0;
+  if (sscanf(q.c_str(), "%d/%d/%d,%d:%d:%d%d", &Y, &M, &D, &h, &m, &s, &z) < 7 || Y < 26 || Y > 60) return;
+  int y = 2000 + Y - (M <= 2), era = y / 400, yoe = y - era * 400, doy = (153 * (M + (M > 2 ? -3 : 9)) + 2) / 5 + D - 1;
+  int64_t days = (int64_t)era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+  gsmClock = (uint32_t)(days * 86400 + h * 3600 + m * 60 + s - z * 900);
+}
+bool gsmSend(const GsmMsg& m) {
+  String t, r;
+  for (size_t i = 0; i < m.text.length() && t.length() < 155; i++) { char c = m.text[i]; if (c >= 32 && c < 127) t += c; }
+  while (Serial1.available()) Serial1.read();
+  Serial1.print("AT+CMGS=\"" + m.to + "\"\r");
+  if (atWait(r, 10000, true) != 1) { Serial1.write(27); delay(500); return false; }
+  r = ""; Serial1.print(t); Serial1.write(26);
+  bool ok = atWait(r, 60000) == 1 && r.indexOf("+CMGS:") >= 0;
+  Serial.printf("SMS vers le reseau 4G : %s\n", ok ? "envoye" : "echec");
+  return ok;
+}
+void gsmReceive(bool discard) {
+  String r; if (at("AT+CMGL=\"ALL\"", r, 10000) != 1) return;
+  int p = 0, n = 0, idx[20];
+  while (n < 20 && (p = r.indexOf("+CMGL: ", p)) >= 0) { idx[n++] = atoi(r.c_str() + p + 7); p += 7; }
+  for (int i = 0; i < n; i++) {
+    String m;
+    // Relu un par un : seule la première ligne fait foi pour l'expéditeur, pas le contenu du message
+    if (!discard && at("AT+CMGR=" + String(idx[i]), m, 5000) == 1) {
+      int h = m.indexOf("+CMGR: "), e = h < 0 ? -1 : m.indexOf("\r\n", h);
+      if (e > 0) {
+        String from = quoted(m, h, 1), body(m.c_str() + e + 2); int z = body.indexOf("\r\n"); 
+        GsmIn* in = new GsmIn{ from, z >= 0 ? body.substring(0, z) : body };
+        if (xQueueSend(gsmInQueue, &in, 0) != pdTRUE) delete in;
+      }
+    }
+    at(("AT+CMGD=" + String(idx[i])).c_str(), 5000);
+  }
+}
+/// Un tour de la tâche modem. Sépare ce qui bloque (ici) de la régulation (loop).
+void modemStep() {
+  static bool ready = false, purged = false; static uint32_t tryAt = 0, regAt = 0, rxAt = 0, sendAt = 0, clockAt = 0, lostAt = 0; static GsmMsg* out = nullptr;
+  uint32_t now = millis();
+  if (gsmKick) { gsmKick = false; ready = false; tryAt = now; }
+  if (!ready) {
+    if ((int32_t)(now - tryAt) < 0) return;
+    ready = modemInit(); tryAt = millis() + 60000; regAt = millis(); lostAt = millis(); purged = false;
+    if (!ready) return;
+  }
+  if ((int32_t)(now - regAt) >= 0) {
+    bool reg = modemRegistered(); regAt = millis() + (reg ? 30000 : 5000);
+    if (reg) lostAt = millis();
+    else if (millis() - lostAt > 600000UL) { ready = false; tryAt = millis(); modemPower(true); return; }   // 10 min sans réseau : on repart de zéro
+    if (reg && (clockAt == 0 || millis() - clockAt > 3600000UL)) { modemClock(); clockAt = millis() | 1; }
+  }
+  if (strcmp(gsmState, "ok")) return;
+  if (!purged) { gsmReceive(true); purged = true; rxAt = millis(); }      // vieux messages : effacés sans être exécutés
+  if (millis() - rxAt > 10000) { rxAt = millis(); gsmReceive(false); }
+  if (!out) { xQueueReceive(gsmQueue, &out, 0); sendAt = millis(); }
+  if (out && (int32_t)(millis() - sendAt) >= 0) {
+    if (gsmSent && millis() - gsmDayAt > 86400000UL) gsmSent = 0;
+    if (gsmSent == 0) gsmDayAt = millis();
+    if (gsmSent >= GSM_MAX_PER_DAY) { gsmResult = 3; delete out; out = nullptr; return; }
+    bool ok = gsmSend(*out); gsmSent++;
+    gsmResult = ok ? 1 : 2;
+    if (ok || ++out->tries >= 5) { delete out; out = nullptr; } else sendAt = millis() + 120000;
+  }
+}
+void modemTask(void*) { for (;;) { modemStep(); vTaskDelay(pdMS_TO_TICKS(200)); } }
+void gsmBegin() {
+  gsm.num[0] = prefs.getString("gsm1", ""); gsm.num[1] = prefs.getString("gsm2", ""); gsm.pin = prefs.getString("gsmp", "");
+  gsmQueue = xQueueCreate(12, sizeof(GsmMsg*)); gsmInQueue = xQueueCreate(6, sizeof(GsmIn*));
+  pinMode(PIN_M_RESET, OUTPUT); digitalWrite(PIN_M_RESET, HIGH);       // actif à l'état BAS
+  pinMode(PIN_M_DTR, OUTPUT); digitalWrite(PIN_M_DTR, LOW);            // modem jamais en veille
+  pinMode(PIN_M_KEY, OUTPUT); digitalWrite(PIN_M_KEY, LOW);
+  Serial1.begin(115200, SERIAL_8N1, PIN_M_RX, PIN_M_TX);
+}
+#endif
+
 void netTask(void*) {
   uint32_t lastTry = 0; bool was = false; uint32_t retryAt = 0; Mail* pending = nullptr; Sms* sms = nullptr; uint32_t smsAt = 0; Push* push = nullptr; uint32_t pushAt = 0;
   for (;;) {
@@ -661,7 +869,11 @@ void setAlert(AlertId id, bool on, float value) {
     String t = "MySmartPool : " + String(ALERT_TEXT[id]) + ".";
     if (id >= A_TANK0 && id <= A_TANK2) t += " Reste environ " + num(value, 0) + " mL, pense a recharger.";
     t += " pH " + num(phP.value, 2) + ", Redox " + num(rxP.value, 0) + " mV.";
-    if (queueSms(t)) { alertSent[id] = true; alertSmsAt[id] = millis(); }
+    bool sent = queueSms(t);
+#if defined(MODEM_4G)
+    sent = gsmAlert(t) || sent;
+#endif
+    if (sent) { alertSent[id] = true; alertSmsAt[id] = millis(); }
   }
   if (!alertMailed[id] || millis() - alertMailAt[id] > MAIL_REPEAT_MS) {
     String body = String(ALERT_TEXT[id]) + ".\n\npH : " + num(phP.value, 2) + "\nRedox : " + num(rxP.value, 0)
@@ -930,6 +1142,9 @@ void sendLive() {
     + ",\"pf\":" + (phP.fault ? "1" : "0") + ",\"rf\":" + (rxP.fault ? "1" : "0") + "}");
 }
 String arr(float a, float b, float c, int d) { return "[" + String(a, d) + "," + String(b, d) + "," + String(c, d) + "]"; }
+#if defined(MODEM_4G)
+String operatorCopy() { xSemaphoreTake(netMutex, portMAX_DELAY); String o = gsmOperator; xSemaphoreGive(netMutex); return o; }
+#endif
 void sendStatus() {
   uint32_t now = millis();
   uint32_t mix = mixLeft(now);
@@ -939,7 +1154,11 @@ void sendStatus() {
     + ",\"rem\":" + arr(st.remain[0], st.remain[1], st.remain[2], 0)
     + ",\"cal_ph\":" + String(cfg.ph.pts) + ",\"cal_rx\":" + String(cfg.rx.pts) + ",\"cd_ph\":" + String(cfg.ph.date) + ",\"cd_rx\":" + String(cfg.rx.date)
     + ",\"flow\":" + (flowOk() ? "true" : "false") + ",\"wifi\":" + (WiFi.status() == WL_CONNECTED ? "true" : "false")
-    + ",\"mail\":" + String(mailResult) + ",\"sms\":" + String(smsResult) + ",\"push\":" + String(pushResult) + ",\"time\":" + (timeValid() ? "true" : "false")
+    + ",\"mail\":" + String(mailResult) + ",\"sms\":" + String(smsResult) + ",\"push\":" + String(pushResult)
+#if defined(MODEM_4G)
+    + ",\"gsm\":\"" + String((const char*)gsmState) + "\",\"gsmq\":" + String((int)gsmSignal) + ",\"gsmr\":" + String((int)gsmResult) + ",\"gsmop\":\"" + jsonEsc(operatorCopy()) + "\""
+#endif
+    + ",\"time\":" + (timeValid() ? "true" : "false")
     + ",\"log\":" + String(logCount()) + ",\"heap\":" + String(ESP.getFreeHeap()));
 }
 void sendConfig() {
@@ -949,6 +1168,9 @@ void sendConfig() {
     + ",\"minutes\":" + String(cfg.intervalMin) + ",\"mix\":" + String(cfg.mixMin) + ",\"maxs\":" + String(cfg.maxDaySec) + ",\"vol\":" + String(cfg.volume, 1)
     + ",\"rate\":" + arr(cfg.rate[0], cfg.rate[1], cfg.rate[2], 2) + ",\"flow\":" + arr(cfg.flow[0], cfg.flow[1], cfg.flow[2], 1) + ",\"tank\":" + arr(cfg.tank[0], cfg.tank[1], cfg.tank[2], 0)
     + ",\"ssid\":\"" + jsonEsc(net.ssid) + "\",\"to\":\"" + jsonEsc(net.to) + "\",\"from\":\"" + jsonEsc(net.from) + "\",\"host\":\"" + jsonEsc(net.host) + "\",\"port\":" + String(net.port)
+#if defined(MODEM_4G)
+    + ",\"gsm1\":\"" + jsonEsc(gsm.num[0]) + "\",\"gsm2\":\"" + jsonEsc(gsm.num[1]) + "\",\"gsm_pin\":" + (gsm.pin.length() ? "true" : "false")
+#endif
     + ",\"push_on\":" + (pushOn ? "true" : "false") + ",\"topic\":\"" + pushTopic + "\""
     + ",\"smsu\":\"" + jsonEsc(net.smsUser) + "\",\"ip\":\"" + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("")) + "\",\"lport\":" + String(TCP_PORT) + ",\"lkey\":\"" + linkKey + "\"");
 }
@@ -1052,6 +1274,20 @@ void handleCommand(const String& j) {
   }
   else if (cmd == "set_push") { pushOn = jsonBool(j, "on"); prefs.putString("pon", pushOn ? "1" : "0"); sendResponse(cmd, true); }
   else if (cmd == "test_push") { if (queuePush("MySmartPool", "Notification de test : les alertes arriveront ici.")) sendResponse(cmd, true); else sendError(cmd, "push_non_configure"); }
+#if defined(MODEM_4G)
+  else if (cmd == "set_gsm") {
+    String a = cleanNumber(jsonString(j, "n1")), b = cleanNumber(jsonString(j, "n2")), p = jsonHas(j, "pin") ? jsonString(j, "pin") : gsm.pin;
+    bool ok = (a.length() == 0 || (a[0] == '+' && a.length() >= 10 && a.length() <= 16)) && (b.length() == 0 || (b[0] == '+' && b.length() >= 10 && b.length() <= 16)) && p.length() <= 8;
+    for (size_t i = 0; i < p.length(); i++) ok &= isdigit((uint8_t)p[i]) != 0;
+    if (!ok) return sendError(cmd, "numero");
+    bool newPin = p != gsm.pin;
+    xSemaphoreTake(netMutex, portMAX_DELAY); gsm.num[0] = a; gsm.num[1] = b; gsm.pin = p; xSemaphoreGive(netMutex);
+    prefs.putString("gsm1", a); prefs.putString("gsm2", b); prefs.putString("gsmp", p);
+    if (newPin) gsmKick = true;
+    sendResponse(cmd, true);
+  }
+  else if (cmd == "test_gsm") { if (gsmAlert("MySmartPool : SMS de test. Reponds ETAT pour les mesures, STOP pour arreter les pompes.")) sendResponse(cmd, true); else sendError(cmd, "numero"); }
+#endif
   else if (cmd == "set_sms") {
     String u = jsonString(j, "user"), k = jsonHas(j, "key") ? jsonString(j, "key") : net.smsKey;
     if (u.length() > 40 || k.length() > 60) return sendError(cmd, "parametre");
@@ -1103,6 +1339,28 @@ void handleCommand(const String& j) {
   else sendError(cmd, "inconnue");
 }
 
+#if defined(MODEM_4G)
+/// SMS reçus et heure du réseau : traités dans loop(), comme les commandes de l'appli.
+void gsmLoop() {
+  if (gsmClock) { uint32_t t = gsmClock; gsmClock = 0; if (!timeValid()) { struct timeval tv = { (time_t)t, 0 }; settimeofday(&tv, nullptr); checkDay(); } }
+  GsmIn* in;
+  while (xQueueReceive(gsmInQueue, &in, 0) == pdTRUE) {
+    String from = in->from, w; 
+    for (size_t i = 0; i < in->text.length() && w.length() < 12; i++) { char c = in->text[i]; if (isalpha((uint8_t)c) && (uint8_t)c < 128) w += (char)toupper(c); else if (w.length()) break; }
+    delete in;
+    if (!sameNumber(from, gsm.num[0]) && !sameNumber(from, gsm.num[1])) { Serial.println("SMS d'un numero inconnu : ignore."); continue; }
+    if (w == "STOP") {
+      cfg.autoMode = false; stopPumps(); saveConfig();
+      queueGsm(from, "MySmartPool : pompes arretees, dosage automatique coupe. Pour le remettre, utilise l'appli.");
+    } else if (w == "ETAT" || w == "TAT" || w == "INFO") {       // « Etat » avec ou sans accent
+      queueGsm(from, "pH " + num(phP.value, 2) + (phP.fault ? " (sonde en defaut)" : "") + ", Redox " + num(rxP.value, 0) + " mV" + (rxP.fault ? " (sonde en defaut)" : "")
+        + ", eau " + num(waterTemp, 1) + " C. Dosage auto " + (cfg.autoMode ? "actif" : "arrete") + ". Bidons pH-/pH+/Cl : "
+        + String(st.remain[0] / 1000, 1) + "/" + String(st.remain[1] / 1000, 1) + "/" + String(st.remain[2] / 1000, 1) + " L");
+    } else if (w.length()) queueGsm(from, "MySmartPool : envoie ETAT pour les mesures, STOP pour arreter les pompes.");
+  }
+}
+#endif
+
 // ---------------------------------------------------------------------------
 //  Setup
 // ---------------------------------------------------------------------------
@@ -1153,6 +1411,9 @@ void setup() {
 
   if (pushTopic.length() != 28) { pushTopic = "msp-" + randomHex(12); prefs.putString("ptop", pushTopic); }
   if (linkKey.length() != 32) { linkKey = randomHex(16); prefs.putString("lkey", linkKey); }   // radio active : vrai hasard
+#if defined(MODEM_4G)
+  gsmBegin(); xTaskCreatePinnedToCore(modemTask, "modem", 8192, nullptr, 1, nullptr, 0);
+#endif
   xTaskCreatePinnedToCore(netTask, "reseau", 12288, nullptr, 1, nullptr, 0);
   enableLoopWDT();                  // boucle bloquée = redémarrage, donc relais au repos
   Serial.println("Pret.");
@@ -1175,6 +1436,9 @@ void loop() {
   }
 
   tcpStep();
+#if defined(MODEM_4G)
+  gsmLoop();
+#endif
   if (wasLinked && !linkUp()) liveOn = false;
   wasLinked = linkUp();
   if (wasConnected && !deviceConnected) tAdv = now - 2000;

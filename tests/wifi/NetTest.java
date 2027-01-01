@@ -10,7 +10,7 @@ public class NetTest {
         String k = "00112233445566778899aabbccddeeff"; NetLink n = link(null);
         n.connect("127.0.0.1", 4210, "ffffffffffffffffffffffffffffffff"); ok(until("#disconnected:wifi_cle", 5000) != null, "mauvaise cle refusee");
         n.connect("127.0.0.1", 4210, k); ok(until("#connected", 5000) != null, "connexion Wi-Fi avec la bonne cle");
-        n.send("{\"cmd\":\"get_status\"}"); String s = until("\"resp\":\"status\"", 3000); ok(s != null && s.contains("\"fw\":\"3.3\"") && s.contains("\"wifi\":true"), "etat de la carte recu");
+        n.send("{\"cmd\":\"get_status\"}"); String s = until("\"resp\":\"status\"", 3000); ok(s != null && s.contains("\"fw\":\"3.4\"") && s.contains("\"wifi\":true"), "etat de la carte recu");
         n.send("{\"cmd\":\"get_config\"}"); s = until("\"resp\":\"config\"", 3000); ok(s != null && s.contains("\"ip\":\"127.0.0.1\"") && s.contains(k), "reglages, adresse et cle recus");
         n.send("{\"cmd\":\"live\",\"on\":true}"); ok(until("\"live\":1", 4000) != null, "mesures en direct");
         n.send("{\"cmd\":\"pump\",\"p\":\"chlore\",\"s\":30}"); ok(until("\"resp\":\"pump\",\"status\":\"ok\"", 3000) != null, "pompe commandee en Wi-Fi");
