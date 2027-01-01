@@ -1,0 +1,58 @@
+#include "mock/mock.h"
+uint64_t g_ms=0,g_unixms=0;time_t g_unix0=0;int g_pin[64],g_mode[64];float g_mv[64];std::map<std::string,std::vector<char>>g_nvs;std::map<std::string,std::string>g_fs;std::vector<std::string>g_notify;int g_mtu=247;float g_temp=24.5;
+#include "../firmware/MySmartPool_v3/MySmartPool_v3.ino"
+time_t sim_time(time_t*){return g_unix0?g_unix0+(g_ms-g_unixms)/1000:g_ms/1000;} int sim_settimeofday(const timeval*t,void*){g_unix0=t->tv_sec;g_unixms=g_ms;return 0;}
+bool ready=false;int fails=0,checks=0;double onMs[3];bool wasOn[3];uint64_t onAt[3];double longest=0;int starts[3];
+bool on(int i){return g_mode[PIN_RELAY[i]]==OUTPUT&&g_pin[PIN_RELAY[i]]==LOW;}
+#define CHECK(c,msg) do{checks++;bool ok_=(c);printf("%s  %s\n",ok_?"OK   ":"ECHEC",msg);if(!ok_)fails++;}while(0)
+bool two=false;
+void onRelay(){int n=0;for(int i=0;i<3;i++){bool o=on(i);n+=o;if(o&&!wasOn[i]){onAt[i]=g_ms;starts[i]++;}if(!o&&wasOn[i]){double d=g_ms-onAt[i];onMs[i]+=d;longest=std::max(longest,d);}wasOn[i]=o;}if(n>1)two=true;}
+void delay(uint32_t n){while(n){uint32_t k=std::min<uint32_t>(n,5);g_ms+=k;n-=k;if(g_ms%10<5)pumpStep();}}
+void run(double s){uint64_t e=g_ms+(uint64_t)(s*1000);while(g_ms<e)loop();}
+void cmd(const char*s){chCmd->v=s;chCmd->cb->onWrite(chCmd);loop();}
+std::string rx(const char*find){std::string all;for(auto&x:g_notify)all+=x;auto p=all.find(find);return p==std::string::npos?"":all.substr(p,400);}
+void clr(){g_notify.clear();for(int i=0;i<3;i++){onMs[i]=0;starts[i]=0;}longest=0;}
+void con(){deviceConnected=true;}
+float phmv(float ph){return 1700-120*(ph-7);} float rxmv(float mv){return 900+mv;}
+void calib(){
+  cmd("{\"cmd\":\"cal_start\",\"probe\":\"ph\"}");g_mv[PIN_PH]=phmv(7);run(15);cmd("{\"cmd\":\"cal_point\",\"probe\":\"ph\",\"buffer\":7.00}");g_mv[PIN_PH]=phmv(4);run(3);
+  clr();cmd("{\"cmd\":\"cal_point\",\"probe\":\"ph\",\"buffer\":4.00}");CHECK(rx("instable").size(),"point refuse pendant que la mesure bouge");
+  run(15);cmd("{\"cmd\":\"cal_point\",\"probe\":\"ph\",\"buffer\":4.00}");cmd("{\"cmd\":\"cal_save\",\"probe\":\"ph\"}");
+  cmd("{\"cmd\":\"cal_start\",\"probe\":\"redox\"}");g_mv[PIN_RX]=rxmv(0);run(15);cmd("{\"cmd\":\"cal_point\",\"probe\":\"redox\",\"buffer\":0}");g_mv[PIN_RX]=rxmv(470);run(15);cmd("{\"cmd\":\"cal_point\",\"probe\":\"redox\",\"buffer\":470}");cmd("{\"cmd\":\"cal_save\",\"probe\":\"redox\"}");}
+void set(float ph,float r){g_mv[PIN_PH]=phmv(ph);g_mv[PIN_RX]=rxmv(r);}
+int main(){
+  srand(1);g_pin[PIN_FLOW]=HIGH;set(8.4,300);setup();onRelay();CHECK(!on(0)&&!on(1)&&!on(2),"relais coupes au demarrage");
+  run(1800);CHECK(starts[0]+starts[1]+starts[2]==0,"aucune dose sans mode automatique");
+  con();cmd("{\"cmd\":\"set_time\",\"unix\":1798800000}");cmd("{\"cmd\":\"set_mode\",\"auto\":true}");run(1800);CHECK(starts[0]+starts[1]+starts[2]==0,"aucune dose sans etalonnage, meme en auto");
+  calib();CHECK(starts[0]+starts[1]+starts[2]==0,"aucune dose pendant l'etalonnage (sonde dans pH 4)");
+  CHECK(cfg.ph.pts==2&&cfg.rx.pts==2,"etalonnages 2 points enregistres");set(7.3,620);run(60);
+  CHECK(fabs(phP.value-7.3)<0.05,"pH lu a 0,05 pres");CHECK(fabs(rxP.value-620)<5,"Redox lu a 5 mV pres");
+  clr();run(7200);CHECK(starts[0]+starts[1]+starts[2]==0,"eau dans la plage : aucune dose en 2 h");
+  g_mv[PIN_RX]=250;clr();run(3600);CHECK(starts[2]==0,"panne reelle (Redox a 0,25 V, soit l'ancien -1400) : pas de chlore en 1 h");CHECK(rx("sonde_redox").size(),"alerte sonde Redox envoyee");
+  g_mv[PIN_RX]=0;run(600);g_mv[PIN_RX]=3300;run(600);CHECK(starts[2]==0,"sonde Redox coupee ou saturee : pas de chlore");
+  set(7.3,620);run(60);set(8.3,620);clr();run(50);CHECK(starts[0]==0,"pH haut depuis 50 s : on attend");run(40);CHECK(starts[0]==1,"pH haut confirme : 1 dose d'acide");
+  run(500);CHECK(starts[0]==1,"pas de 2e dose pendant le melange (10 min)");CHECK(fabs(onMs[0]-3000)<40,"dose par defaut = 3,0 s");
+  run(3600*3);CHECK(track[0].locked&&starts[0]==6,"6 doses sans effet : blocage");CHECK(rx("sans_effet_ph_minus").size(),"alerte sans effet envoyee");
+  cmd("{\"cmd\":\"unlock\"}");cmd("{\"cmd\":\"set_dosing\",\"vol\":30,\"phm\":10,\"php\":10,\"chl\":15,\"fphm\":80,\"fphp\":80,\"fchl\":80,\"tphm\":5000,\"tphp\":5000,\"tchl\":5000}");
+  cmd("{\"cmd\":\"set_time\",\"unix\":1798956000}");set(7.3,620);run(120);clr();float p0=9.0;for(int i=0;i<30;i++){set(p0-=0.035f,620);run(660);}CHECK(longest<=30020,"une dose ne depasse jamais 30 s");CHECK(st.dayMs[0]<=300000,"maximum journalier de 300 s respecte");CHECK(st.dayMs[0]==300000&&starts[0]<=10&&rx("max_jour_ph_minus").size(),"maximum atteint : injections arretees et alerte");
+  printf("       pompe acide : %.0f s injectees, compteur %.0f s\n",onMs[0]/1000,st.dayMs[0]/1000.);
+  uint32_t d=st.dayMs[0];memset((void*)&st,0,sizeof st);loadAll();CHECK(st.dayMs[0]==d&&d>0,"compteur du jour conserve apres redemarrage");
+  // boucle bloquee pendant une dose
+  st.dayMs[0]=0;for(int i=0;i<3;i++){track[i]=Track();}cmd("{\"cmd\":\"unlock\"}");set(7.3,620);run(700);clr();set(8.3,620);while(!on(0)&&g_ms<4e9)loop();delay(120000);CHECK(!on(0)&&longest<=30020,"boucle bloquee 2 min : la pompe s'arrete quand meme a l'heure");
+  // alternance pH / chlore
+  set(8.3,350);for(auto&t:track)t=Track();clr();run(3*660);CHECK(starts[0]&&starts[2],"pH et chlore hors plage : doses alternees");CHECK(!two,"jamais deux pompes en meme temps");
+  // debit
+  cmd("{\"cmd\":\"set_safety\",\"mix\":10,\"maxs\":300,\"flow_en\":true}");g_pin[PIN_FLOW]=HIGH;for(auto&t:track)t=Track();clr();run(1500);CHECK(starts[0]+starts[2]==0,"pas de circulation : aucune dose");
+  g_pin[PIN_FLOW]=LOW;while(!on(0)&&!on(2))loop();run(2);g_pin[PIN_FLOW]=HIGH;run(0.1);CHECK(!on(0)&&!on(2),"circulation perdue pendant une dose : arret immediat");g_pin[PIN_FLOW]=LOW;
+  // arret d'urgence
+  run(1);cmd("{\"cmd\":\"set_mode\",\"auto\":false}");run(1);cmd("{\"cmd\":\"pump\",\"p\":\"chlore\",\"s\":60}");run(1);CHECK(on(2),"marche manuelle");cmd("{\"cmd\":\"stop\"}");run(0.05);CHECK(!on(2)&&!cfg.autoMode,"STOP coupe la pompe et le mode auto");
+  clr();cmd("{\"cmd\":\"pump\",\"p\":\"chlore\",\"s\":500}");CHECK(rx("parametre").size()&&!on(2),"duree manuelle excessive refusee");
+  clr();cmd("{\"cmd\":\"set_alerts\",\"enabled\":true,\"ph_low\":7.6,\"ph_high\":7.0,\"redox_low\":600,\"redox_high\":750}");CHECK(rx("seuils").size()&&cfg.phHigh==7.8f,"seuils incoherents refuses");
+  // synchro, y compris avec MTU minimal
+  for(int m:{247,23}){g_mtu=m;uint32_t n=logCount();clr();cmd("{\"cmd\":\"sync_request\",\"v\":2}");run(120);size_t c=0;std::string all;for(auto&x:g_notify)all+=x;for(size_t p=0;(p=all.find("\"d\":\"",p))!=std::string::npos;){p+=5;size_t e=all.find('"',p);c+=(e-p)/4*3/12;}
+    printf("       MTU %d : %u mesures, %zu recues\n",m,n,c);CHECK(n>100&&c==n&&rx("\"done\"").size(),"historique complet transfere");}
+  uint32_t n=logCount();cmd("{\"cmd\":\"sync_ack\",\"n\":3}");CHECK(logCount()==n,"mauvais compte recu : rien n'est efface");
+  cmd("{\"cmd\":\"sync_request\",\"v\":2}");run(120);char b[64];snprintf(b,64,"{\"cmd\":\"sync_ack\",\"n\":%u}",syncCount);cmd(b);CHECK(logCount()<3,"bon compte : journal purge");
+  // mots de passe avec guillemets
+  cmd("{\"cmd\":\"set_network\",\"ssid\":\"Box\",\"wpwd\":\"a\\\"b\\\\c,\\\"to\\\":x\",\"to\":\"m@x.fr\",\"from\":\"f@x.fr\",\"host\":\"smtp.gmail.com\",\"port\":465}");CHECK(net.wpwd=="a\"b\\c,\"to\":x"&&net.to=="m@x.fr","mot de passe avec guillemets conserve");
+  printf("\n%d controles, %d echec(s)\n",checks,fails);return fails;}

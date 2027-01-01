@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>MySmartPool</title>
+<link rel="stylesheet" href="style.css"></head><body>
+<main id="view"></main>
+<nav id="nav">
+<button data-p="home"><svg viewBox="0 0 24 24"><path d="M12 3s7 7.6 7 12.2A7 7 0 0 1 5 15.200C5 10.600 12 3 12 3z"/></svg>Bassin</button>
+<button data-p="hist"><svg viewBox="0 0 24 24"><path d="M3 17l5-6 4 3 8-9M3 21h18"/></svg>Historique</button>
+<button data-p="alerts"><svg viewBox="0 0 24 24"><path d="M6 10a6 6 0 0 1 12 0c0 6 2 7 2 7H4s2-1 2-7M10 21h4"/></svg>Alertes<i id="badge" hidden></i></button>
+<button data-p="set"><svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>Réglages</button>
+</nav>
+<div id="toast" role="status"></div>
+<div id="sheet" hidden><div class="box" role="dialog" aria-modal="true"><h2 id="sh-t"></h2><p id="sh-b"></p><div class="row"><button class="btn ghost" id="sh-no">Annuler</button><button class="btn" id="sh-ok"></button></div></div></div>
+<script src="core.js"></script><script src="demo.js"></script><script src="ui.js"></script></body></html>

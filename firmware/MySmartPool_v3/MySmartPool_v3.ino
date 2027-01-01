@@ -1,0 +1,992 @@
+/*
+ * ============================================================================
+ *  MySmartPool v3 — Régulation pH / chlore de piscine, Bluetooth + Wi-Fi
+ * ============================================================================
+ *  CARTES : ESP32 DevKit (WROOM-32, 30 ou 38 broches)  -> "ESP32 Dev Module"
+ *           Arduino Nano ESP32                         -> "Arduino Nano ESP32"
+ *  Un Arduino Nano classique (ATmega328) n'a PAS de Bluetooth : il ne convient pas.
+ *
+ *  BIBLIOTHÈQUES (Outils > Gérer les bibliothèques) :
+ *    - ReadyMail          (Mobizt)
+ *    - OneWire            (Paul Stoffregen)
+ *    - DallasTemperature  (Miles Burton)
+ *  RÉGLAGE IDE : Outils > Partition Scheme > "Huge APP (3MB No OTA/1MB SPIFFS)"
+ *
+ *  CÂBLAGE             DevKit     Nano ESP32
+ *    Sonde pH          GPIO34     A0      \  via pont diviseur 10k / 20k
+ *    Sonde Redox       GPIO32     A2      /  (3,3 V MAX sur ces entrées)
+ *    DS18B20           GPIO4      D4      + 4,7k vers 3V3
+ *    Contact débit     GPIO33     D2      contact vers GND = l'eau circule
+ *    Relais pH-        GPIO25     D13     \
+ *    Relais pH+        GPIO26     D12      > actifs à l'état BAS
+ *    Relais chlore     GPIO27     D7      /
+ *
+ *  SÉCURITÉS DE DOSAGE
+ *    - aucun dosage tant que le mode automatique n'est pas activé dans l'appli ;
+ *    - aucun dosage sans étalonnage 2 points de la sonde concernée ;
+ *    - sonde hors plage plausible = dosage bloqué ;
+ *    - une seule pompe à la fois, puis un temps de mélange avant la suivante ;
+ *    - durée maximale par injection ET par jour, conservées après un redémarrage ;
+ *    - arrêt si plusieurs doses de suite restent sans effet ;
+ *    - arrêt si l'eau ne circule plus (contact de débit, si activé) ;
+ *    - la coupure des pompes a sa propre tâche : ni un email, ni le Bluetooth
+ *      ne peuvent la retarder.
+ *  Ces sécurités logicielles ne remplacent pas un asservissement électrique à
+ *  la filtration : alimente le 12 V des pompes depuis le contacteur de filtration.
+ * ============================================================================
+ */
+
+#if !defined(ESP32)
+#error "Carte sans Bluetooth : choisis 'ESP32 Dev Module' ou 'Arduino Nano ESP32'."
+#endif
+
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include <LittleFS.h>
+#include <Preferences.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <sys/time.h>
+#include <time.h>
+#define ENABLE_SMTP
+#include <ReadyMail.h>
+
+#define FW_VERSION "3.0"
+
+// ---------------------------------------------------------------------------
+//  Broches
+// ---------------------------------------------------------------------------
+#if defined(ARDUINO_NANO_ESP32)
+const int PIN_PH = A0, PIN_RX = A2, PIN_DS18B20 = D4, PIN_FLOW = D2;
+const int PIN_RELAY[3] = { D13, D12, D7 };
+#else
+const int PIN_PH = 34, PIN_RX = 32, PIN_DS18B20 = 4, PIN_FLOW = 33;
+const int PIN_RELAY[3] = { 25, 26, 27 };
+#endif
+#define RELAY_ON  LOW
+#define RELAY_OFF HIGH
+
+enum { ACID = 0, BASE = 1, CHLORE = 2, NO_PUMP = 255 };
+const char* const PUMP_NAME[3] = { "ph_minus", "ph_plus", "chlore" };
+
+// ---------------------------------------------------------------------------
+//  Limites de sécurité (volontairement dans le code, pas dans l'appli)
+// ---------------------------------------------------------------------------
+const uint32_t DOSE_MS_DEFAULT = 3000;     // tant que le volume du bassin n'est pas réglé
+const uint32_t DOSE_MS_MAX     = 30000;    // une injection automatique
+const uint32_t MANUAL_MS_MAX   = 60000;    // amorçage / mesure de débit
+const uint32_t CONFIRM_MS      = 60000;    // hors plage depuis au moins 1 min
+const uint32_t WARMUP_MS       = 60000;    // après démarrage
+const uint32_t FLOW_STABLE_MS  = 30000;    // l'eau doit circuler depuis 30 s
+const uint8_t  NO_EFFECT_DOSES = 6;        // doses de suite sans effet -> blocage
+const uint32_t CAL_TIMEOUT_MS  = 30UL * 60000UL;
+const uint32_t MAIL_REPEAT_MS  = 6UL * 3600000UL;
+
+// ---------------------------------------------------------------------------
+//  Configuration et compteurs, conservés en mémoire (NVS)
+// ---------------------------------------------------------------------------
+struct Cal { float slope; float offset; uint32_t pts; uint32_t date; };  // valeur = mV * slope + offset
+
+struct Config {
+  uint32_t magic;
+  bool  autoMode, alerts, flowSensor, dosing;
+  float phLow, phHigh, rxLow, rxHigh;
+  uint32_t intervalMin, mixMin, maxDaySec;
+  float volume;          // m3
+  float rate[3];         // mL par m3 pour 0,1 pH (acide, base) ou 100 mV (chlore)
+  float flow[3];         // débit des pompes, mL/min
+  float tank[3];         // taille des bidons, mL
+  Cal   ph, rx;
+};
+const uint32_t CONFIG_MAGIC = 0x4D535033;
+
+struct State {
+  uint32_t magic;
+  float    remain[3];    // estimation du reste dans chaque bidon, mL
+  uint32_t dayMs[3];     // temps de pompe du jour
+  int32_t  dayNum;
+  int32_t  lastReport;
+  // statistiques de la semaine
+  uint32_t n, nRx, nT, alerts, doseMs[3];
+  float    phSum, phMin, phMax, rxSum, rxMin, rxMax, tSum, doseMl[3];
+};
+const uint32_t STATE_MAGIC = 0x4D535335;
+
+Config cfg;
+State  st;
+Preferences prefs;
+
+struct NetCfg { String ssid, wpwd, to, from, fpwd, host; int port; } net;
+
+void defaultConfig() {
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.magic = CONFIG_MAGIC;
+  cfg.autoMode = false; cfg.alerts = true; cfg.flowSensor = false; cfg.dosing = false;
+  cfg.phLow = 6.8f; cfg.phHigh = 7.8f; cfg.rxLow = 500; cfg.rxHigh = 750;
+  cfg.intervalMin = 5; cfg.mixMin = 10; cfg.maxDaySec = 300;
+  cfg.volume = 30;
+  cfg.rate[ACID] = 10; cfg.rate[BASE] = 10; cfg.rate[CHLORE] = 15;
+  for (int i = 0; i < 3; i++) { cfg.flow[i] = 80; cfg.tank[i] = 5000; }
+  // Avant étalonnage : PH4502C centré sur 2,5 V, ramené à 1,667 V par le pont 10k/20k.
+  cfg.ph.slope = -1.0f / 120.0f; cfg.ph.offset = 7.0f + 1666.7f / 120.0f;
+  cfg.rx.slope = 1.5f;           cfg.rx.offset = -2500.0f;
+}
+void resetWeek() {
+  st.n = st.nRx = st.nT = st.alerts = 0;
+  st.phSum = st.rxSum = st.tSum = 0;
+  st.phMin = 99; st.phMax = -99; st.rxMin = 9999; st.rxMax = -9999;
+  for (int i = 0; i < 3; i++) { st.doseMs[i] = 0; st.doseMl[i] = 0; }
+}
+void saveConfig() { prefs.putBytes("cfg", &cfg, sizeof(cfg)); }
+void saveState()  { prefs.putBytes("st", &st, sizeof(st)); }
+
+void loadAll() {
+  prefs.begin("mysmartpool", false);
+  if (prefs.getBytesLength("cfg") != sizeof(cfg) || prefs.getBytes("cfg", &cfg, sizeof(cfg)) != sizeof(cfg)
+      || cfg.magic != CONFIG_MAGIC) defaultConfig();
+  if (prefs.getBytesLength("st") != sizeof(st) || prefs.getBytes("st", &st, sizeof(st)) != sizeof(st)
+      || st.magic != STATE_MAGIC) {
+    memset(&st, 0, sizeof(st));
+    st.magic = STATE_MAGIC; st.dayNum = -1; st.lastReport = -1;
+    for (int i = 0; i < 3; i++) st.remain[i] = cfg.tank[i];
+    resetWeek();
+  }
+  net.ssid = prefs.getString("ssid", ""); net.wpwd = prefs.getString("wpwd", "");
+  net.to   = prefs.getString("to", "");   net.from = prefs.getString("from", "");
+  net.fpwd = prefs.getString("fpwd", ""); net.host = prefs.getString("host", "smtp.gmail.com");
+  net.port = prefs.getInt("port", 465);
+}
+
+// ---------------------------------------------------------------------------
+//  Heure
+// ---------------------------------------------------------------------------
+bool timeValid() { return time(nullptr) > 1700000000; }
+int32_t localDay(time_t t) { struct tm m; localtime_r(&t, &m); return m.tm_year * 366 + m.tm_yday; }
+
+// ---------------------------------------------------------------------------
+//  POMPES — tâche dédiée : elle seule écrit sur les relais
+// ---------------------------------------------------------------------------
+portMUX_TYPE pumpMux = portMUX_INITIALIZER_UNLOCKED;
+volatile uint8_t  pumpActive = NO_PUMP;
+volatile uint32_t pumpStart = 0, pumpMs = 0, lastPumpEnd = 0;
+volatile bool     pumpManual = false, pumpEver = false, pumpCut = false;
+
+bool flowOk() { return !cfg.flowSensor || digitalRead(PIN_FLOW) == LOW; }
+
+void pumpStep() {
+  uint8_t active; bool manual; uint32_t start, dur;
+  portENTER_CRITICAL(&pumpMux);
+  active = pumpActive; manual = pumpManual; start = pumpStart; dur = pumpMs;
+  portEXIT_CRITICAL(&pumpMux);
+
+  uint32_t now = millis();
+  bool cut = active != NO_PUMP && !manual && !flowOk();
+  if (active != NO_PUMP && (cut || now - start >= dur)) {
+    for (int i = 0; i < 3; i++) digitalWrite(PIN_RELAY[i], RELAY_OFF);
+    portENTER_CRITICAL(&pumpMux);
+    pumpActive = NO_PUMP; lastPumpEnd = now; pumpEver = true;
+    if (cut) pumpCut = true;
+    portEXIT_CRITICAL(&pumpMux);
+    return;
+  }
+  for (int i = 0; i < 3; i++) digitalWrite(PIN_RELAY[i], i == active ? RELAY_ON : RELAY_OFF);
+}
+void pumpTask(void*) { for (;;) { pumpStep(); vTaskDelay(pdMS_TO_TICKS(10)); } }
+
+void stopPumps() {
+  portENTER_CRITICAL(&pumpMux);
+  if (pumpActive != NO_PUMP) { pumpMs = 0; }
+  portEXIT_CRITICAL(&pumpMux);
+}
+bool requestPump(uint8_t p, uint32_t ms, bool manual) {
+  uint32_t cap = manual ? MANUAL_MS_MAX : DOSE_MS_MAX;
+  if (p > 2 || ms == 0) return false;
+  if (ms > cap) ms = cap;
+  bool ok = false;
+  portENTER_CRITICAL(&pumpMux);
+  if (pumpActive == NO_PUMP) {
+    pumpStart = millis(); pumpMs = ms; pumpManual = manual; pumpActive = p; ok = true;
+  }
+  portEXIT_CRITICAL(&pumpMux);
+  return ok;
+}
+
+// ---------------------------------------------------------------------------
+//  Bluetooth — UUID identiques à la v2
+// ---------------------------------------------------------------------------
+#define SVC_UUID   "0fd7a1d0-1f4a-4c6e-9b2a-7e3c5a1b0001"
+#define PH_UUID    "0fd7a1d0-1f4a-4c6e-9b2a-7e3c5a1b0002"
+#define REDOX_UUID "0fd7a1d0-1f4a-4c6e-9b2a-7e3c5a1b0003"
+#define TEMP_UUID  "0fd7a1d0-1f4a-4c6e-9b2a-7e3c5a1b0004"
+#define STAT_UUID  "0fd7a1d0-1f4a-4c6e-9b2a-7e3c5a1b0005"
+#define CMD_UUID   "0fd7a1d0-1f4a-4c6e-9b2a-7e3c5a1b0006"
+#define RESP_UUID  "0fd7a1d0-1f4a-4c6e-9b2a-7e3c5a1b0007"
+
+BLEServer* bleServer = nullptr;
+BLECharacteristic *chPh, *chRx, *chT, *chStat, *chCmd, *chResp;
+volatile bool deviceConnected = false;
+QueueHandle_t cmdQueue;
+
+// Le rappel Bluetooth ne fait QUE déposer la commande : tout est traité dans loop().
+void enqueueCommand(const char* s, size_t len) {
+  if (len == 0 || len > 600) return;
+  char* copy = (char*)malloc(len + 1);
+  if (!copy) return;
+  memcpy(copy, s, len); copy[len] = 0;
+  if (xQueueSend(cmdQueue, &copy, 0) != pdTRUE) free(copy);
+}
+class ServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer*) override { deviceConnected = true; }
+  void onDisconnect(BLEServer*) override { deviceConnected = false; }
+};
+class CmdCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) override { auto v = c->getValue(); enqueueCommand(v.c_str(), v.length()); }
+};
+
+/// Envoie un message JSON. S'il dépasse la taille négociée avec le téléphone
+/// (certains restent à 20 octets), il part en morceaux que l'appli recolle.
+void sendJson(const String& s) {
+  if (!deviceConnected) return;
+  uint16_t mtu = bleServer->getPeerMTU(bleServer->getConnId());
+  if (mtu < 23) mtu = 23;
+  if (mtu > 247) mtu = 247;
+  size_t step = mtu - 3, len = s.length();
+  for (size_t i = 0; i < len && deviceConnected; i += step) {
+    size_t n = len - i < step ? len - i : step;
+    chResp->setValue((uint8_t*)s.c_str() + i, n);
+    chResp->notify();
+    delay(12);
+  }
+}
+void sendResponse(const String& cmd, bool ok, const String& extra = "") {
+  String r = "{\"resp\":\"" + cmd + "\",\"status\":\"" + (ok ? "ok" : "error") + "\"";
+  if (extra.length()) r += "," + extra;
+  sendJson(r + "}");
+}
+void sendError(const String& cmd, const char* why) { sendResponse(cmd, false, "\"why\":\"" + String(why) + "\""); }
+
+// ---------------------------------------------------------------------------
+//  JSON minimal (objets plats)
+// ---------------------------------------------------------------------------
+int jsonFind(const String& s, const char* key) {   // position juste après "clé":
+  String k = "\"" + String(key) + "\"";
+  int p = 0;
+  while ((p = s.indexOf(k, p)) >= 0) {
+    int i = p + k.length();
+    while (i < (int)s.length() && s[i] == ' ') i++;
+    bool startsKey = p == 0 || s[p - 1] != '\\';
+    if (startsKey && i < (int)s.length() && s[i] == ':') {
+      i++;
+      while (i < (int)s.length() && s[i] == ' ') i++;
+      return i;
+    }
+    p += k.length();
+  }
+  return -1;
+}
+bool jsonHas(const String& s, const char* key) { return jsonFind(s, key) >= 0; }
+String jsonString(const String& s, const char* key) {
+  int i = jsonFind(s, key);
+  String out;
+  if (i < 0 || i >= (int)s.length() || s[i] != '"') return out;
+  for (i++; i < (int)s.length() && s[i] != '"'; i++) {
+    if (s[i] == '\\' && i + 1 < (int)s.length()) i++;
+    out += s[i];
+  }
+  return out;
+}
+double jsonNumber(const String& s, const char* key) {
+  int i = jsonFind(s, key);
+  if (i < 0) return NAN;
+  const char* p = s.c_str() + i; char* end;
+  double v = strtod(p, &end);
+  return end == p ? NAN : v;
+}
+bool jsonBool(const String& s, const char* key) {
+  int i = jsonFind(s, key);
+  return i >= 0 && (s.startsWith("true", i) || s[i] == '1');
+}
+bool readNum(const String& s, const char* key, double lo, double hi, float& out) {
+  double v = jsonNumber(s, key);
+  if (isnan(v) || v < lo || v > hi) return false;
+  out = (float)v; return true;
+}
+String jsonEsc(const String& s) {
+  String o;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if (c == '\n') o += "\\n";
+    else if ((uint8_t)c >= 32) o += c;
+  }
+  return o;
+}
+String num(float v, int dec) { return isnan(v) ? String("null") : String(v, dec); }
+
+// ---------------------------------------------------------------------------
+//  SONDES — médiane de 21 lectures chaque seconde, puis lissage
+// ---------------------------------------------------------------------------
+struct Probe {
+  float mv = NAN, value = NAN;
+  float ring[10]; uint8_t n = 0, pos = 0;
+  uint8_t good = 0; bool fault = true;
+  float mean() const { float s = 0; for (int i = 0; i < n; i++) s += ring[i]; return n ? s / n : NAN; }
+  float span() const {
+    if (n < 10) return 9999;
+    float a = ring[0], b = ring[0];
+    for (int i = 1; i < 10; i++) { if (ring[i] < a) a = ring[i]; if (ring[i] > b) b = ring[i]; }
+    return b - a;
+  }
+} phP, rxP;
+float waterTemp = NAN;
+const float STABLE_MV = 6.0f;   // variation maximale sur 10 s pour accepter un point d'étalonnage
+
+float medianMilliVolts(int pin) {
+  uint16_t a[21];
+  for (int i = 0; i < 21; i++) {
+    uint16_t v = (uint16_t)analogReadMilliVolts(pin);
+    int j = i; while (j > 0 && a[j - 1] > v) { a[j] = a[j - 1]; j--; }
+    a[j] = v; delayMicroseconds(200);
+  }
+  return a[10];
+}
+void updateProbe(Probe& p, int pin, const Cal& c, float lo, float hi) {
+  float raw = medianMilliVolts(pin);
+  p.ring[p.pos] = raw; p.pos = (p.pos + 1) % 10; if (p.n < 10) p.n++;
+  p.mv = isnan(p.mv) || fabsf(raw - p.mv) > 150 ? raw : p.mv + 0.15f * (raw - p.mv);
+  p.value = p.mv * c.slope + c.offset;
+  bool ok = raw > 60 && raw < 3080 && p.value >= lo && p.value <= hi;
+  if (!ok) { p.good = 0; p.fault = true; }
+  else if (p.good < 30) { if (++p.good == 30) p.fault = false; }
+}
+
+OneWire oneWire(PIN_DS18B20);
+DallasTemperature ds(&oneWire);
+void updateTemp() {
+  float t = ds.getTempCByIndex(0);
+  waterTemp = (t > -20 && t < 60) ? t : NAN;
+  ds.requestTemperatures();         // non bloquant (setWaitForConversion(false))
+}
+
+// ---------------------------------------------------------------------------
+//  Emails — préparés ici, envoyés par une tâche séparée
+// ---------------------------------------------------------------------------
+struct Mail { String subject, body; uint8_t tries; };
+QueueHandle_t mailQueue;
+SemaphoreHandle_t netMutex;
+volatile int mailResult = 0;       // 0 = aucun envoi, 1 = envoyé, 2 = échec
+volatile bool wifiKick = true;
+String outlookToken, tokenBuffer;  // jeton Microsoft Graph fourni par le téléphone
+
+NetCfg netCopy() { xSemaphoreTake(netMutex, portMAX_DELAY); NetCfg c = net; xSemaphoreGive(netMutex); return c; }
+
+bool queueMail(const String& subject, const String& body) {
+  if (net.ssid.length() == 0 || net.to.length() == 0) return false;
+  Mail* m = new Mail{ subject, body, 0 };
+  if (xQueueSend(mailQueue, &m, 0) != pdTRUE) { delete m; return false; }
+  return true;
+}
+bool isOutlook(const NetCfg& c) { return c.host == "smtp-mail.outlook.com" || c.host == "smtp.office365.com"; }
+
+bool sendViaGraph(const NetCfg& c, const Mail& m) {
+  xSemaphoreTake(netMutex, portMAX_DELAY); String token = outlookToken; xSemaphoreGive(netMutex);
+  if (token.length() == 0) { Serial.println("Outlook : pas de jeton."); return false; }
+  WiFiClientSecure client; client.setInsecure();
+  HTTPClient https;
+  if (!https.begin(client, "https://graph.microsoft.com/v1.0/me/sendMail")) return false;
+  https.addHeader("Authorization", "Bearer " + token);
+  https.addHeader("Content-Type", "application/json");
+  int code = https.POST("{\"message\":{\"subject\":\"" + jsonEsc(m.subject) + "\",\"body\":{\"contentType\":\"Text\",\"content\":\""
+                        + jsonEsc(m.body) + "\"},\"toRecipients\":[{\"emailAddress\":{\"address\":\"" + jsonEsc(c.to) + "\"}}]}}");
+  https.end();
+  Serial.printf("Outlook : code HTTP %d\n", code);
+  return code == 202;
+}
+bool sendViaSmtp(const NetCfg& c, const Mail& m) {
+  if (c.from.length() == 0) return false;
+  // Certificat non vérifié, comme en v2. Utilise un compte dédié aux alertes.
+  WiFiClientSecure ssl; ssl.setInsecure();
+  SMTPClient smtp(ssl);
+  smtp.connect(c.host, c.port, [](SMTPStatus s) { Serial.println(s.text); });
+  if (!smtp.isConnected()) return false;
+  smtp.authenticate(c.from, c.fpwd, readymail_auth_password);
+  if (!smtp.isAuthenticated()) return false;
+  SMTPMessage msg;
+  msg.headers.add(rfc822_from, "MySmartPool <" + c.from + ">");
+  msg.headers.add(rfc822_to, c.to);
+  msg.headers.add(rfc822_subject, m.subject);
+  msg.text.body(m.body);
+  msg.timestamp = time(nullptr);
+  bool ok = smtp.send(msg);
+  smtp.stop();
+  return ok;
+}
+void netTask(void*) {
+  uint32_t lastTry = 0; bool was = false; uint32_t retryAt = 0; Mail* pending = nullptr;
+  for (;;) {
+    NetCfg c = netCopy();
+    bool up = WiFi.status() == WL_CONNECTED;
+    if (up && !was) configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.google.com");
+    was = up;
+    if (c.ssid.length() && (wifiKick || (!up && millis() - lastTry > 60000))) {
+      wifiKick = false; lastTry = millis();
+      WiFi.mode(WIFI_STA); WiFi.disconnect(); WiFi.begin(c.ssid.c_str(), c.wpwd.c_str());
+    }
+    if (!pending) xQueueReceive(mailQueue, &pending, 0);
+    if (pending && up && timeValid() && (pending->tries == 0 || (int32_t)(millis() - retryAt) >= 0)) {
+      bool ok = isOutlook(c) ? sendViaGraph(c, *pending) : sendViaSmtp(c, *pending);
+      mailResult = ok ? 1 : 2;
+      if (ok || ++pending->tries >= 3) { delete pending; pending = nullptr; }
+      else retryAt = millis() + 300000;
+    }
+    vTaskDelay(pdMS_TO_TICKS(500));
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  ALERTES — une par évènement, mémorisées pour l'appli, email espacé de 6 h
+// ---------------------------------------------------------------------------
+enum AlertId { A_PH_HIGH, A_PH_LOW, A_RX_LOW, A_RX_HIGH, A_PROBE_PH, A_PROBE_RX,
+               A_TANK0, A_TANK1, A_TANK2, A_NOEFF0, A_NOEFF1, A_NOEFF2,
+               A_DAY0, A_DAY1, A_DAY2, A_FLOW, A_COUNT };
+const char* const ALERT_KEY[A_COUNT] = { "ph_high", "ph_low", "redox_low", "redox_high", "sonde_ph", "sonde_redox",
+  "bidon_ph_minus", "bidon_ph_plus", "bidon_chlore", "sans_effet_ph_minus", "sans_effet_ph_plus", "sans_effet_chlore",
+  "max_jour_ph_minus", "max_jour_ph_plus", "max_jour_chlore", "debit" };
+const char* const ALERT_TEXT[A_COUNT] = { "pH trop haut", "pH trop bas", "Redox trop bas", "Redox trop haut",
+  "Sonde pH : valeur impossible, dosage bloque", "Sonde Redox : valeur impossible, dosage bloque",
+  "Bidon pH- presque vide", "Bidon pH+ presque vide", "Bidon chlore presque vide",
+  "pH- : doses sans effet, dosage bloque", "pH+ : doses sans effet, dosage bloque", "Chlore : doses sans effet, dosage bloque",
+  "pH- : maximum du jour atteint", "pH+ : maximum du jour atteint", "Chlore : maximum du jour atteint",
+  "Plus de circulation d'eau pendant une injection" };
+bool alertOn[A_COUNT]; bool alertMailed[A_COUNT]; uint32_t alertMailAt[A_COUNT];
+struct AlertLog { uint32_t ts; uint8_t id; float v; } alertLog[20]; uint8_t alertN = 0, alertPos = 0;
+
+void setAlert(AlertId id, bool on, float value) {
+  if (!on) { alertOn[id] = false; return; }
+  if (alertOn[id]) return;
+  alertOn[id] = true;
+  st.alerts++;
+  uint32_t ts = timeValid() ? (uint32_t)time(nullptr) : 0;
+  alertLog[alertPos] = { ts, (uint8_t)id, value }; alertPos = (alertPos + 1) % 20; if (alertN < 20) alertN++;
+  Serial.printf("ALERTE %s (%.2f)\n", ALERT_KEY[id], value);
+  if (!cfg.alerts) return;
+  sendResponse("alert", true, "\"type\":\"" + String(ALERT_KEY[id]) + "\",\"value\":" + num(value, 2) + ",\"ts\":" + String(ts));
+  if (!alertMailed[id] || millis() - alertMailAt[id] > MAIL_REPEAT_MS) {
+    String body = String(ALERT_TEXT[id]) + ".\n\npH : " + num(phP.value, 2) + "\nRedox : " + num(rxP.value, 0)
+                + " mV\nEau : " + num(waterTemp, 1) + " C\n";
+    if (queueMail("MySmartPool - " + String(ALERT_TEXT[id]), body)) { alertMailed[id] = true; alertMailAt[id] = millis(); }
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  ÉTALONNAGE — 1 ou 2 points, moyenne sur 10 s, refusé si la mesure bouge
+// ---------------------------------------------------------------------------
+struct CalPoint { float ref, mv; };
+struct CalSession { CalPoint p[2]; uint8_t n = 0; } calPh, calRx;
+bool calActive = false; uint32_t calSince = 0;
+
+const char* computeCal(const CalSession& s, Cal& c, bool isPh) {   // nullptr si réussi
+  if (s.n == 0) return "aucun_point";
+  Cal r = c;
+  if (s.n == 2) {
+    float dmv = s.p[1].mv - s.p[0].mv, dref = s.p[1].ref - s.p[0].ref;
+    if (fabsf(dmv) < 20) return "points_identiques";
+    r.slope = dref / dmv;
+  }
+  float mvPerUnit = fabsf(1.0f / r.slope);
+  if (isPh ? (mvPerUnit < 60 || mvPerUnit > 260) : (fabsf(r.slope) < 0.2f || fabsf(r.slope) > 12)) return "pente_anormale";
+  r.offset = s.p[0].ref - s.p[0].mv * r.slope;
+  r.pts = s.n; r.date = timeValid() ? (uint32_t)time(nullptr) : 0;
+  c = r; return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+//  HISTORIQUE — 12 octets par mesure, en mémoire flash
+// ---------------------------------------------------------------------------
+#define LOG_FILE "/hist3.bin"
+#define LOG_TMP  "/hist3.tmp"
+struct __attribute__((packed)) Rec { uint32_t ts; int16_t ph100, rx, t10; uint16_t flags; };
+const size_t MAX_LOG_BYTES = 360000;    // 30 000 mesures, environ 100 jours à 5 min
+bool fsOk = false;
+File syncFile; uint32_t syncLeft = 0, syncCount = 0; bool syncing = false, syncV2 = false;
+
+int16_t toI16(float v) { return isnan(v) ? INT16_MIN : (int16_t)constrain(lroundf(v), -32767L, 32767L); }
+Rec makeRec() {
+  Rec r; r.ts = (uint32_t)time(nullptr);
+  r.ph100 = toI16(phP.value * 100); r.rx = toI16(rxP.value); r.t10 = toI16(waterTemp * 10);
+  r.flags = (phP.fault ? 1 : 0) | (rxP.fault ? 2 : 0) | (calActive ? 4 : 0);
+  return r;
+}
+void dropOldest(size_t bytes) {   // supprime le début du journal
+  File src = LittleFS.open(LOG_FILE, "r");
+  if (!src) return;
+  if (bytes >= src.size()) { src.close(); LittleFS.remove(LOG_FILE); return; }
+  File tmp = LittleFS.open(LOG_TMP, "w");
+  if (!tmp) { src.close(); return; }
+  src.seek(bytes);
+  uint8_t buf[512]; int n; bool ok = true;
+  while ((n = src.read(buf, sizeof(buf))) > 0) { ok &= tmp.write(buf, n) == (size_t)n; feedLoopWDT(); }
+  src.close(); tmp.close();
+  if (!ok) { LittleFS.remove(LOG_TMP); return; }   // flash pleine : on garde l'original
+  LittleFS.remove(LOG_FILE); LittleFS.rename(LOG_TMP, LOG_FILE);
+}
+void logMeasurement() {
+  if (!fsOk || !timeValid()) return;   // sans heure fiable, rien d'exploitable
+  size_t size = 0;
+  File f = LittleFS.open(LOG_FILE, "a");
+  if (!f) return;
+  Rec r = makeRec(); f.write((uint8_t*)&r, sizeof(r)); size = f.size(); f.close();
+  if (size > MAX_LOG_BYTES && !syncing) dropOldest((MAX_LOG_BYTES / 2 / sizeof(Rec)) * sizeof(Rec));
+}
+uint32_t logCount() {
+  if (!fsOk || !LittleFS.exists(LOG_FILE)) return 0;
+  File f = LittleFS.open(LOG_FILE, "r"); uint32_t n = f ? f.size() / sizeof(Rec) : 0; if (f) f.close(); return n;
+}
+String base64(const uint8_t* d, size_t n) {
+  static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  String o; o.reserve((n + 2) / 3 * 4);
+  for (size_t i = 0; i < n; i += 3) {
+    uint32_t v = d[i] << 16 | (i + 1 < n ? d[i + 1] << 8 : 0) | (i + 2 < n ? d[i + 2] : 0);
+    o += T[v >> 18]; o += T[(v >> 12) & 63];
+    o += i + 1 < n ? T[(v >> 6) & 63] : '='; o += i + 2 < n ? T[v & 63] : '=';
+  }
+  return o;
+}
+void endSync() { if (syncFile) syncFile.close(); syncing = false; }
+void startSync(bool v2) {
+  endSync();
+  syncCount = syncLeft = logCount(); syncV2 = v2;
+  sendResponse("sync_request", true, "\"count\":" + String(v2 ? syncCount : syncCount * 3));
+  if (syncCount) syncFile = LittleFS.open(LOG_FILE, "r");
+  syncing = true;
+}
+void stepSync() {     // quelques mesures à chaque tour : la régulation continue
+  if (!syncing) return;
+  if (!deviceConnected) { endSync(); syncCount = 0; return; }
+  for (int k = 0; k < 4 && syncLeft; k++) {
+    Rec b[13]; uint32_t want = syncV2 ? (syncLeft < 13 ? syncLeft : 13) : 1;
+    int got = syncFile.read((uint8_t*)b, want * sizeof(Rec));
+    if (got != (int)(want * sizeof(Rec))) { endSync(); syncCount = 0; sendError("sync_request", "lecture"); return; }
+    syncLeft -= want;
+    if (syncV2) sendJson("{\"sync\":\"b\",\"d\":\"" + base64((uint8_t*)b, got) + "\"}");
+    else {            // ancienne appli : une valeur par message
+      String ts = ",\"ts\":" + String(b[0].ts) + ",\"v\":";
+      sendJson("{\"sync\":\"point\",\"t\":0" + ts + String(b[0].ph100 / 100.0f, 2) + "}");
+      sendJson("{\"sync\":\"point\",\"t\":1" + ts + String(b[0].rx) + "}");
+      if (b[0].t10 != INT16_MIN) sendJson("{\"sync\":\"point\",\"t\":2" + ts + String(b[0].t10 / 10.0f, 1) + "}");
+    }
+  }
+  if (syncLeft == 0) { endSync(); sendJson("{\"resp\":\"sync_request\",\"status\":\"done\",\"n\":" + String(syncCount) + "}"); }
+}
+
+// ---------------------------------------------------------------------------
+//  RÉGULATION
+// ---------------------------------------------------------------------------
+struct Track { uint32_t outSince = 0; bool out = false; uint8_t doses = 0; float first = 0; bool locked = false; } track[3];
+const char *whyPh = "demarrage", *whyRx = "demarrage";
+uint32_t flowSince = 0; bool flowWas = false; uint8_t lastPump = NO_PUMP; uint32_t dayMillis = 0;
+
+uint32_t computeDoseMs(uint8_t p, float deviation) {
+  if (!cfg.dosing || cfg.flow[p] <= 0) return DOSE_MS_DEFAULT;
+  float ml = cfg.volume * cfg.rate[p] * deviation / (p == CHLORE ? 100.0f : 0.1f);
+  float ms = ml / cfg.flow[p] * 60000.0f;
+  return (uint32_t)constrain(ms, 500.0f, (float)DOSE_MS_MAX);
+}
+void accountDose(uint8_t p, uint32_t ms) {
+  float ml = ms / 60000.0f * cfg.flow[p];
+  st.dayMs[p] += ms; st.doseMs[p] += ms; st.doseMl[p] += ml;
+  st.remain[p] = st.remain[p] > ml ? st.remain[p] - ml : 0;
+  saveState();                       // avant la fin de la dose : un redémarrage ne remet rien à zéro
+  setAlert((AlertId)(A_TANK0 + p), st.remain[p] < cfg.tank[p] * 0.10f, st.remain[p]);
+}
+void checkDay() {
+  if (timeValid()) {
+    int32_t d = localDay(time(nullptr));
+    if (d != st.dayNum) {
+      st.dayNum = d; for (int i = 0; i < 3; i++) { st.dayMs[i] = 0; setAlert((AlertId)(A_DAY0 + i), false, 0); }
+      saveState();
+    }
+  } else if (millis() - dayMillis > 86400000UL) {
+    dayMillis = millis(); for (int i = 0; i < 3; i++) st.dayMs[i] = 0; saveState();
+  }
+}
+const char* commonBlock(uint32_t now) {
+  if (!cfg.autoMode) return "manuel";
+  if (calActive) return "etalonnage";
+  if (now < WARMUP_MS) return "demarrage";
+  if (!flowWas || now - flowSince < FLOW_STABLE_MS) return "debit";
+  if (pumpActive != NO_PUMP) return "injection";
+  if (pumpEver && now - lastPumpEnd < cfg.mixMin * 60000UL) return "melange";
+  return nullptr;
+}
+void setOut(uint8_t p, bool out, uint32_t now) {
+  Track& t = track[p];
+  if (out && !t.out) { t.out = true; t.outSince = now; }
+  if (!out) { t.out = false; t.doses = 0; }
+}
+bool confirmed(uint8_t p, uint32_t now) { return track[p].out && now - track[p].outSince >= CONFIRM_MS; }
+
+/// Retourne la raison du blocage, ou nullptr si la dose est partie.
+const char* tryDose(uint8_t p, float value, float deviation, uint32_t now) {
+  Track& t = track[p];
+  if (t.locked) return "sans_effet";
+  if (!confirmed(p, now)) return "confirmation";
+  if (t.doses >= NO_EFFECT_DOSES) {
+    float gain = p == ACID ? t.first - value : value - t.first;
+    if (gain < (p == CHLORE ? 20.0f : 0.1f)) {
+      t.locked = true; setAlert((AlertId)(A_NOEFF0 + p), true, value); return "sans_effet";
+    }
+    t.doses = 0;
+  }
+  uint32_t ms = computeDoseMs(p, deviation), cap = cfg.maxDaySec * 1000UL;
+  uint32_t left = st.dayMs[p] < cap ? cap - st.dayMs[p] : 0;
+  if (left < 500) { setAlert((AlertId)(A_DAY0 + p), true, value); return "max_jour"; }
+  if (ms > left) ms = left;
+  if (st.remain[p] <= 0) return "bidon_vide";
+  if (!requestPump(p, ms, false)) return "injection";
+  if (t.doses++ == 0) t.first = value;
+  lastPump = p;
+  accountDose(p, ms);
+  Serial.printf("DOSE %s %lu ms\n", PUMP_NAME[p], (unsigned long)ms);
+  sendResponse("dose", true, "\"p\":\"" + String(PUMP_NAME[p]) + "\",\"ms\":" + String(ms));
+  return nullptr;
+}
+void regulate(uint32_t now) {
+  bool fl = flowOk();
+  if (fl && !flowWas) flowSince = now;
+  flowWas = fl;
+  if (pumpCut) { pumpCut = false; setAlert(A_FLOW, true, 0); }
+  else if (fl && now - flowSince > 600000UL) setAlert(A_FLOW, false, 0);
+
+  float ph = phP.value, rx = rxP.value;
+  bool phUse = !phP.fault && !calActive, rxUse = !rxP.fault && !calActive;
+  setOut(ACID,   phUse && ph > cfg.phHigh, now);
+  setOut(BASE,   phUse && ph < cfg.phLow,  now);
+  setOut(CHLORE, rxUse && rx < cfg.rxLow,  now);
+
+  // Alertes (indépendantes du mode automatique)
+  static uint32_t rxHighSince = 0; static bool rxHigh = false;
+  bool hi = rxUse && rx > cfg.rxHigh; if (hi && !rxHigh) rxHighSince = now; rxHigh = hi;
+  if (confirmed(ACID, now)) setAlert(A_PH_HIGH, true, ph);     else if (phUse && ph < cfg.phHigh - 0.05f) setAlert(A_PH_HIGH, false, 0);
+  if (confirmed(BASE, now)) setAlert(A_PH_LOW, true, ph);      else if (phUse && ph > cfg.phLow + 0.05f)  setAlert(A_PH_LOW, false, 0);
+  if (confirmed(CHLORE, now)) setAlert(A_RX_LOW, true, rx);    else if (rxUse && rx > cfg.rxLow + 10)     setAlert(A_RX_LOW, false, 0);
+  if (hi && now - rxHighSince > CONFIRM_MS) setAlert(A_RX_HIGH, true, rx); else if (rxUse && rx < cfg.rxHigh - 10) setAlert(A_RX_HIGH, false, 0);
+  if (now > WARMUP_MS && !calActive) { setAlert(A_PROBE_PH, phP.fault, ph); setAlert(A_PROBE_RX, rxP.fault, rx); }
+
+  // Dosage
+  const char* common = commonBlock(now);
+  whyPh = phP.fault ? "sonde" : cfg.ph.pts < 2 ? "non_etalonnee" : (!track[ACID].out && !track[BASE].out) ? "ok" : common;
+  whyRx = rxP.fault ? "sonde" : cfg.rx.pts < 2 ? "non_etalonnee" : !track[CHLORE].out ? "ok" : common;
+  if (!cfg.autoMode) { whyPh = whyRx = "manuel"; return; }
+  if (calActive)     { whyPh = whyRx = "etalonnage"; return; }
+  // Priorité au pH, mais en alternance pour que le chlore ne soit jamais oublié.
+  for (int turn = 0; turn < 2; turn++) {
+    bool chl = (lastPump == ACID || lastPump == BASE) ? turn == 0 : turn == 1;
+    const char*& why = chl ? whyRx : whyPh;
+    if (why) continue;
+    if (pumpActive != NO_PUMP) { why = "injection"; continue; }
+    if (chl) why = tryDose(CHLORE, rx, cfg.rxLow - rx, now);
+    else if (track[ACID].out) why = tryDose(ACID, ph, ph - cfg.phHigh, now);
+    else why = tryDose(BASE, ph, cfg.phLow - ph, now);
+    if (!why) why = "injection";
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  Statistiques et rapport hebdomadaire (vendredi à partir de 18 h)
+// ---------------------------------------------------------------------------
+const int REPORT_WEEKDAY = 5, REPORT_HOUR = 18;
+void weekStats() {
+  if (calActive) return;
+  if (!phP.fault) { st.n++; st.phSum += phP.value; st.phMin = min(st.phMin, phP.value); st.phMax = max(st.phMax, phP.value); }
+  if (!rxP.fault) { st.nRx++; st.rxSum += rxP.value; st.rxMin = min(st.rxMin, rxP.value); st.rxMax = max(st.rxMax, rxP.value); }
+  if (!isnan(waterTemp)) { st.nT++; st.tSum += waterTemp; }
+}
+bool sendReport() {
+  String b = "Rapport hebdomadaire MySmartPool\n\npH : " + num(phP.value, 2);
+  if (st.n) b += " (moyenne " + String(st.phSum / st.n, 2) + ", min " + String(st.phMin, 2) + ", max " + String(st.phMax, 2) + ")";
+  b += "\nRedox : " + num(rxP.value, 0) + " mV";
+  if (st.nRx) b += " (moyenne " + String(st.rxSum / st.nRx, 0) + ", min " + String(st.rxMin, 0) + ", max " + String(st.rxMax, 0) + ")";
+  if (st.nT) b += "\nEau : " + String(st.tSum / st.nT, 1) + " C en moyenne";
+  const char* label[3] = { "pH-", "pH+", "Chlore" };
+  b += "\n\nInjections de la semaine\n";
+  for (int i = 0; i < 3; i++) {
+    b += "  " + String(label[i]) + " : " + String(st.doseMl[i], 0) + " mL (" + String(st.doseMs[i] / 60000.0f, 1) + " min), reste environ " + String(st.remain[i], 0) + " mL";
+    if (st.doseMl[i] > 1) b += ", soit " + String((int)(st.remain[i] / (st.doseMl[i] / 7))) + " jours";
+    b += "\n";
+  }
+  b += "\nAlertes de la semaine : " + String(st.alerts) + "\n";
+  return queueMail("MySmartPool - Rapport hebdomadaire", b);
+}
+void checkReport() {
+  if (!timeValid()) return;
+  time_t t = time(nullptr); struct tm m; localtime_r(&t, &m);
+  int32_t d = localDay(t);
+  if (m.tm_wday != REPORT_WEEKDAY || m.tm_hour < REPORT_HOUR || st.lastReport == d) return;
+  if (!sendReport()) return;
+  st.lastReport = d; resetWeek(); saveState();
+}
+
+// ---------------------------------------------------------------------------
+//  Messages vers l'appli
+// ---------------------------------------------------------------------------
+bool liveOn = false; uint32_t liveSince = 0;
+void sendLive() {
+  sendJson("{\"live\":1,\"ph\":" + num(phP.value, 2) + ",\"pmv\":" + num(phP.mean(), 0) + ",\"ps\":" + (phP.span() <= STABLE_MV ? "1" : "0")
+    + ",\"rx\":" + num(rxP.value, 0) + ",\"rmv\":" + num(rxP.mean(), 0) + ",\"rs\":" + (rxP.span() <= STABLE_MV ? "1" : "0")
+    + ",\"t\":" + num(waterTemp, 1) + ",\"pump\":" + String(pumpActive == NO_PUMP ? -1 : (int)pumpActive)
+    + ",\"pf\":" + (phP.fault ? "1" : "0") + ",\"rf\":" + (rxP.fault ? "1" : "0") + "}");
+}
+String arr(float a, float b, float c, int d) { return "[" + String(a, d) + "," + String(b, d) + "," + String(c, d) + "]"; }
+void sendStatus() {
+  uint32_t now = millis();
+  uint32_t mix = pumpEver && now - lastPumpEnd < cfg.mixMin * 60000UL ? (cfg.mixMin * 60000UL - (now - lastPumpEnd)) / 1000 : 0;
+  sendResponse("status", true, "\"fw\":\"" FW_VERSION "\",\"up\":" + String(now / 1000) + ",\"auto\":" + (cfg.autoMode ? "true" : "false")
+    + ",\"why_ph\":\"" + String(whyPh ? whyPh : "") + "\",\"why_rx\":\"" + String(whyRx ? whyRx : "") + "\",\"mix\":" + String(mix)
+    + ",\"day\":" + arr(st.dayMs[0] / 1000.0f, st.dayMs[1] / 1000.0f, st.dayMs[2] / 1000.0f, 0)
+    + ",\"rem\":" + arr(st.remain[0], st.remain[1], st.remain[2], 0)
+    + ",\"cal_ph\":" + String(cfg.ph.pts) + ",\"cal_rx\":" + String(cfg.rx.pts) + ",\"cd_ph\":" + String(cfg.ph.date) + ",\"cd_rx\":" + String(cfg.rx.date)
+    + ",\"flow\":" + (flowOk() ? "true" : "false") + ",\"wifi\":" + (WiFi.status() == WL_CONNECTED ? "true" : "false")
+    + ",\"mail\":" + String(mailResult) + ",\"time\":" + (timeValid() ? "true" : "false")
+    + ",\"log\":" + String(logCount()) + ",\"heap\":" + String(ESP.getFreeHeap()));
+}
+void sendConfig() {
+  sendResponse("config", true, "\"alerts\":" + String(cfg.alerts ? "true" : "false") + ",\"flow_en\":" + (cfg.flowSensor ? "true" : "false")
+    + ",\"dosing\":" + (cfg.dosing ? "true" : "false")
+    + ",\"ph_low\":" + String(cfg.phLow, 2) + ",\"ph_high\":" + String(cfg.phHigh, 2) + ",\"redox_low\":" + String(cfg.rxLow, 0) + ",\"redox_high\":" + String(cfg.rxHigh, 0)
+    + ",\"minutes\":" + String(cfg.intervalMin) + ",\"mix\":" + String(cfg.mixMin) + ",\"maxs\":" + String(cfg.maxDaySec) + ",\"vol\":" + String(cfg.volume, 1)
+    + ",\"rate\":" + arr(cfg.rate[0], cfg.rate[1], cfg.rate[2], 2) + ",\"flow\":" + arr(cfg.flow[0], cfg.flow[1], cfg.flow[2], 1) + ",\"tank\":" + arr(cfg.tank[0], cfg.tank[1], cfg.tank[2], 0)
+    + ",\"ssid\":\"" + jsonEsc(net.ssid) + "\",\"to\":\"" + jsonEsc(net.to) + "\",\"from\":\"" + jsonEsc(net.from) + "\",\"host\":\"" + jsonEsc(net.host) + "\",\"port\":" + String(net.port));
+}
+void sendAlerts() {
+  for (int k = 0; k < alertN; k++) {
+    AlertLog& a = alertLog[(alertPos + 20 - alertN + k) % 20];
+    sendJson("{\"resp\":\"alert\",\"status\":\"ok\",\"old\":true,\"type\":\"" + String(ALERT_KEY[a.id]) + "\",\"value\":" + num(a.v, 2) + ",\"ts\":" + String(a.ts) + "}");
+  }
+}
+void measureAndSend() {
+  logMeasurement(); weekStats();
+  if (!deviceConnected) return;
+  String v = String(phP.value, 2); chPh->setValue((uint8_t*)v.c_str(), v.length()); chPh->notify();
+  v = String(rxP.value, 0);        chRx->setValue((uint8_t*)v.c_str(), v.length()); chRx->notify();
+  if (!isnan(waterTemp)) { v = String(waterTemp, 1); chT->setValue((uint8_t*)v.c_str(), v.length()); chT->notify(); }
+}
+uint32_t lastMeasure = 0; bool measured = false;
+
+int pumpIndex(const String& s) { for (int i = 0; i < 3; i++) if (s == PUMP_NAME[i]) return i; return -1; }
+
+// ---------------------------------------------------------------------------
+//  Commandes de l'appli (celles de la v2 restent acceptées)
+// ---------------------------------------------------------------------------
+void handleCommand(const String& j) {
+  String cmd = jsonString(j, "cmd");
+  Serial.println("CMD " + cmd);
+
+  if (cmd == "stop") { cfg.autoMode = false; stopPumps(); saveConfig(); sendResponse(cmd, true); }
+  else if (cmd == "set_mode") {
+    cfg.autoMode = jsonBool(j, "auto"); if (!cfg.autoMode) stopPumps(); saveConfig(); sendResponse(cmd, true);
+  }
+  else if (cmd == "unlock") {
+    for (int i = 0; i < 3; i++) { track[i].locked = false; track[i].doses = 0; setAlert((AlertId)(A_NOEFF0 + i), false, 0); }
+    sendResponse(cmd, true);
+  }
+  else if (cmd == "pump") {                       // marche manuelle : amorçage, mesure de débit
+    int p = pumpIndex(jsonString(j, "p")); double s = jsonNumber(j, "s");
+    if (p < 0 || isnan(s) || s <= 0 || s > MANUAL_MS_MAX / 1000) return sendError(cmd, "parametre");
+    if (cfg.autoMode) return sendError(cmd, "mode_auto");
+    uint32_t ms = (uint32_t)(s * 1000);
+    if (!requestPump(p, ms, true)) return sendError(cmd, "pompe_occupee");
+    lastPump = p; accountDose(p, ms); sendResponse(cmd, true);
+  }
+  else if (cmd == "get_status") sendStatus();
+  else if (cmd == "get_config") sendConfig();
+  else if (cmd == "get_alerts") sendAlerts();
+  else if (cmd == "live") { liveOn = jsonBool(j, "on"); liveSince = millis(); sendResponse(cmd, true); }
+  else if (cmd == "set_time") {
+    double u = jsonNumber(j, "unix");
+    if (isnan(u) || u < 1700000000.0 || u > 4102444800.0) return sendError(cmd, "parametre");
+    struct timeval tv = { (time_t)u, 0 }; settimeofday(&tv, nullptr); checkDay(); sendResponse(cmd, true);
+  }
+  else if (cmd == "set_interval") {
+    double m = jsonNumber(j, "minutes");
+    if (isnan(m) || m < 1 || m > 1440) return sendError(cmd, "parametre");
+    cfg.intervalMin = (uint32_t)m; saveConfig(); sendResponse(cmd, true, "\"minutes\":" + String(cfg.intervalMin));
+  }
+  else if (cmd == "set_alerts") {
+    float a, b, c, d;
+    if (!readNum(j, "ph_low", 6, 8.5, a) || !readNum(j, "ph_high", 6, 8.5, b) || !readNum(j, "redox_low", 200, 900, c)
+        || !readNum(j, "redox_high", 200, 950, d) || b - a < 0.2f || d - c < 20) return sendError(cmd, "seuils");
+    cfg.alerts = jsonBool(j, "enabled"); cfg.phLow = a; cfg.phHigh = b; cfg.rxLow = c; cfg.rxHigh = d;
+    saveConfig(); sendResponse(cmd, true);
+  }
+  else if (cmd == "set_safety") {
+    float mix, maxs;
+    if (!readNum(j, "mix", 5, 240, mix) || !readNum(j, "maxs", 10, 1800, maxs)) return sendError(cmd, "parametre");
+    cfg.mixMin = (uint32_t)mix; cfg.maxDaySec = (uint32_t)maxs; cfg.flowSensor = jsonBool(j, "flow_en");
+    for (int i = 0; i < 3; i++) setAlert((AlertId)(A_DAY0 + i), false, 0);
+    saveConfig(); sendResponse(cmd, true);
+  }
+  else if (cmd == "set_dosing") {
+    Config c = cfg;
+    const char* kr[3] = { "phm", "php", "chl" }; const char* kf[3] = { "fphm", "fphp", "fchl" }; const char* kt[3] = { "tphm", "tphp", "tchl" };
+    if (!readNum(j, "vol", 0.5, 2000, c.volume)) return sendError(cmd, "parametre");
+    for (int i = 0; i < 3; i++)
+      if (!readNum(j, kr[i], 0.01, 500, c.rate[i]) || !readNum(j, kf[i], 0.5, 2000, c.flow[i]) || !readNum(j, kt[i], 50, 200000, c.tank[i])) return sendError(cmd, "parametre");
+    bool first = !cfg.dosing;
+    cfg = c; cfg.dosing = true;
+    if (first) { for (int i = 0; i < 3; i++) st.remain[i] = cfg.tank[i]; saveState(); }
+    saveConfig(); sendResponse(cmd, true);
+  }
+  else if (cmd == "refill_tank") {
+    int p = pumpIndex(jsonString(j, "probe"));
+    if (p < 0) return sendError(cmd, "parametre");
+    st.remain[p] = cfg.tank[p]; setAlert((AlertId)(A_TANK0 + p), false, 0); saveState();
+    sendResponse(cmd, true, "\"probe\":\"" + String(PUMP_NAME[p]) + "\"");
+  }
+  else if (cmd == "set_network") {
+    NetCfg c;
+    c.ssid = jsonString(j, "ssid"); c.to = jsonString(j, "to"); c.from = jsonString(j, "from"); c.host = jsonString(j, "host");
+    double port = jsonNumber(j, "port"); c.port = port > 0 && port < 65536 ? (int)port : 465;
+    // Mot de passe absent du message = inchangé
+    c.wpwd = jsonHas(j, "wpwd") ? jsonString(j, "wpwd") : net.wpwd;
+    c.fpwd = jsonHas(j, "fpwd") ? jsonString(j, "fpwd") : net.fpwd;
+    xSemaphoreTake(netMutex, portMAX_DELAY); net = c; xSemaphoreGive(netMutex);
+    prefs.putString("ssid", c.ssid); prefs.putString("wpwd", c.wpwd); prefs.putString("to", c.to);
+    prefs.putString("from", c.from); prefs.putString("fpwd", c.fpwd); prefs.putString("host", c.host); prefs.putInt("port", c.port);
+    wifiKick = true; sendResponse(cmd, true);
+  }
+  else if (cmd == "send_report_now") { if (sendReport()) sendResponse(cmd, true); else sendError(cmd, "reseau_non_configure"); }
+  else if (cmd == "token_start") { tokenBuffer = ""; sendResponse(cmd, true); }
+  else if (cmd == "token_chunk") { if (tokenBuffer.length() < 6000) tokenBuffer += jsonString(j, "data"); }
+  else if (cmd == "token_end") {
+    xSemaphoreTake(netMutex, portMAX_DELAY); outlookToken = tokenBuffer; xSemaphoreGive(netMutex);
+    tokenBuffer = ""; sendResponse(cmd, true, "\"len\":" + String(outlookToken.length()));
+  }
+  else if (cmd == "measure_now") { measureAndSend(); lastMeasure = millis(); measured = true; sendResponse(cmd, true); }
+  else if (cmd == "sync_request") startSync(jsonNumber(j, "v") == 2);
+  else if (cmd == "sync_ack") {
+    double n = jsonNumber(j, "n");                // l'appli confirme le nombre reçu : sinon on n'efface rien
+    if (syncing || syncCount == 0 || (!isnan(n) && (uint32_t)n != syncCount)) { sendResponse(cmd, syncCount == 0 && !syncing); syncCount = 0; return; }
+    dropOldest((size_t)syncCount * sizeof(Rec)); syncCount = 0; sendResponse(cmd, true);
+  }
+  else if (cmd.startsWith("cal_")) {
+    String probe = jsonString(j, "probe");
+    if (probe != "ph" && probe != "redox") return sendError(cmd, "parametre");
+    bool isPh = probe == "ph"; CalSession& s = isPh ? calPh : calRx; Probe& p = isPh ? phP : rxP;
+    String tag = "\"probe\":\"" + probe + "\"";
+    if (cmd == "cal_start") { s.n = 0; calActive = true; calSince = millis(); stopPumps(); sendResponse(cmd, true, tag); }
+    else if (cmd == "cal_cancel") { s.n = 0; calActive = false; sendResponse(cmd, true, tag); }
+    else if (cmd == "cal_point") {
+      double ref = jsonNumber(j, "buffer");
+      if (isnan(ref) || (isPh ? (ref < 1 || ref > 13) : (ref < -500 || ref > 1000))) return sendError(cmd, "parametre");
+      if (!calActive) { calActive = true; stopPumps(); }
+      calSince = millis();
+      if (p.span() > STABLE_MV && !jsonBool(j, "force")) return sendError(cmd, "instable");
+      CalPoint pt = { (float)ref, p.mean() };
+      int slot = s.n; for (int i = 0; i < s.n; i++) if (fabsf(s.p[i].ref - pt.ref) < 0.01f) slot = i;
+      if (slot > 1) slot = 1;
+      s.p[slot] = pt; if (slot >= s.n) s.n = slot + 1;
+      sendResponse(cmd, true, tag + ",\"buffer\":" + String(ref, 2) + ",\"mv\":" + String(pt.mv, 0) + ",\"n\":" + String(s.n));
+    }
+    else if (cmd == "cal_save") {
+      const char* err = computeCal(s, isPh ? cfg.ph : cfg.rx, isPh);
+      if (err) return sendError(cmd, err);
+      s.n = 0; calActive = false; p.mv = NAN; p.good = 0; p.fault = true;
+      saveConfig(); sendResponse(cmd, true, tag + ",\"pts\":" + String((isPh ? cfg.ph : cfg.rx).pts));
+    }
+    else sendError(cmd, "inconnue");
+  }
+  else sendError(cmd, "inconnue");
+}
+
+// ---------------------------------------------------------------------------
+//  Setup
+// ---------------------------------------------------------------------------
+void setup() {
+  // Relais coupés avant toute autre chose, sans impulsion au démarrage.
+  for (int i = 0; i < 3; i++) { pinMode(PIN_RELAY[i], INPUT_PULLUP); digitalWrite(PIN_RELAY[i], RELAY_OFF); pinMode(PIN_RELAY[i], OUTPUT); digitalWrite(PIN_RELAY[i], RELAY_OFF); }
+  pinMode(PIN_FLOW, INPUT_PULLUP);
+  Serial.begin(115200);
+  Serial.printf("\nMySmartPool " FW_VERSION " (cause du redemarrage : %d)\n", (int)esp_reset_reason());
+
+  loadAll();
+  setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1); tzset();
+  fsOk = LittleFS.begin(true);
+  if (!fsOk) Serial.println("LittleFS indisponible : verifie le Partition Scheme.");
+  analogReadResolution(12);
+  analogSetPinAttenuation(PIN_PH, ADC_11db); analogSetPinAttenuation(PIN_RX, ADC_11db);
+  ds.begin(); ds.setWaitForConversion(false); ds.requestTemperatures();
+
+  cmdQueue = xQueueCreate(16, sizeof(char*));
+  mailQueue = xQueueCreate(6, sizeof(Mail*));
+  netMutex = xSemaphoreCreateMutex();
+  xTaskCreatePinnedToCore(pumpTask, "pompes", 3072, nullptr, 10, nullptr, 1);
+
+  BLEDevice::init("MySmartPool");
+  BLEDevice::setMTU(247);
+  bleServer = BLEDevice::createServer();
+  bleServer->setCallbacks(new ServerCallbacks());
+  BLEService* s = bleServer->createService(BLEUUID(SVC_UUID), 30);
+  auto notifyChar = [&](const char* uuid) {
+    BLECharacteristic* c = s->createCharacteristic(uuid, BLECharacteristic::PROPERTY_NOTIFY);
+    c->addDescriptor(new BLE2902()); return c;
+  };
+  chPh = notifyChar(PH_UUID); chRx = notifyChar(REDOX_UUID); chT = notifyChar(TEMP_UUID);
+  chStat = s->createCharacteristic(STAT_UUID, BLECharacteristic::PROPERTY_READ);
+  chStat->setValue("{\"fw\":\"" FW_VERSION "\",\"name\":\"MySmartPool\"}");
+  chCmd = s->createCharacteristic(CMD_UUID, BLECharacteristic::PROPERTY_WRITE);
+  chCmd->setCallbacks(new CmdCallbacks());
+  chResp = notifyChar(RESP_UUID);
+  s->start();
+  BLEAdvertising* adv = BLEDevice::getAdvertising();
+  adv->addServiceUUID(SVC_UUID); adv->setScanResponse(true);
+  BLEDevice::startAdvertising();
+
+  xTaskCreatePinnedToCore(netTask, "reseau", 12288, nullptr, 1, nullptr, 0);
+  enableLoopWDT();                  // boucle bloquée = redémarrage, donc relais au repos
+  Serial.println("Pret.");
+}
+
+// ---------------------------------------------------------------------------
+//  Boucle principale
+// ---------------------------------------------------------------------------
+void loop() {
+  static uint32_t t1s = 0, t10s = 0, tAdv = 0, tSave = 0;
+  static bool wasConnected = false; static String line;
+  uint32_t now = millis();
+
+  char* raw;
+  while (xQueueReceive(cmdQueue, &raw, 0) == pdTRUE) { String j(raw); free(raw); handleCommand(j); }
+  while (Serial.available()) {      // les mêmes commandes JSON marchent au moniteur série
+    char c = Serial.read();
+    if (c == '\n') { line.trim(); if (line.length()) enqueueCommand(line.c_str(), line.length()); line = ""; }
+    else if (line.length() < 600) line += c;
+  }
+
+  if (wasConnected && !deviceConnected) { liveOn = false; tAdv = now - 2000; }
+  wasConnected = deviceConnected;
+  if (!deviceConnected && now - tAdv > 3000) { tAdv = now; BLEDevice::startAdvertising(); }
+
+  if (now - t1s >= 1000) {
+    t1s = now;
+    updateProbe(phP, PIN_PH, cfg.ph, 4.0f, 10.0f);
+    updateProbe(rxP, PIN_RX, cfg.rx, 100.0f, 950.0f);
+    if (calActive && now - calSince > CAL_TIMEOUT_MS) { calActive = false; calPh.n = calRx.n = 0; }
+    checkDay();
+    regulate(now);
+    if (liveOn && now - liveSince > 300000UL) liveOn = false;
+    if (liveOn) sendLive();
+  }
+  if (now - t10s >= 10000) { t10s = now; updateTemp(); checkReport(); if (liveOn && !syncing) sendStatus(); }
+  if (now - tSave >= 3600000UL) { tSave = now; saveState(); }
+
+  // Première mesure après 30 s, le temps que les sondes se stabilisent
+  if ((!measured && now > 30000) || (measured && now - lastMeasure >= cfg.intervalMin * 60000UL)) { lastMeasure = now; measured = true; measureAndSend(); }
+  stepSync();
+  delay(5);
+}

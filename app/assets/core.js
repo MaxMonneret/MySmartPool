@@ -1,0 +1,139 @@
+'use strict';
+// ---------------------------------------------------------------- État
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const nf = (v, d = 0) => v == null || isNaN(v) ? '–' : Number(v).toLocaleString('fr-FR', { minimumFractionDigits: d, maximumFractionDigits: d });
+const store = { get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* stockage plein */ } } };
+const S = {
+  conn: 'off', demo: false, found: [], live: null, liveAt: 0, status: null, lastSync: 0, syncing: false, syncRx: 0, fg: true, tries: 0,
+  config: store.get('config', null), addr: store.get('addr', null), alerts: store.get('alerts', []), seen: store.get('seen', 0),
+  hist: [], keys: new Set()
+};
+const PUMPS = ['ph_minus', 'ph_plus', 'chlore'], PUMP_FR = ['pH−', 'pH+', 'Chlore'];
+const DEF = { ph_low: 6.8, ph_high: 7.8, redox_low: 500, redox_high: 750 };
+const cfg = () => Object.assign({}, DEF, S.config || {});
+
+// ---------------------------------------------------------------- Liaison carte
+const native = window.Android || null;
+const waits = {};                                   // une attente par type de réponse
+const link = { send(o) { const t = JSON.stringify(o); return S.demo ? Demo.receive(t) : !!native && native.send(t); } };
+function request(o, as, ms = 7000) {
+  const key = as || o.cmd;
+  return new Promise((ok, no) => {
+    if (S.conn !== 'on') return no(new Error('hors_ligne'));
+    if (waits[key]) { clearTimeout(waits[key].t); waits[key].no(new Error('remplacee')); }
+    const w = waits[key] = { ok, no, t: setTimeout(() => { if (waits[key] === w) delete waits[key]; no(new Error('delai')); }, ms) };
+    if (!link.send(o)) { clearTimeout(w.t); delete waits[key]; no(new Error('hors_ligne')); }
+  });
+}
+const ERR = {
+  hors_ligne: 'Carte non connectée.', delai: 'La carte ne répond pas. Rapproche-toi et réessaie.', remplacee: 'Action remplacée.',
+  parametre: 'Valeur refusée par la carte : hors limites.', seuils: 'Seuils incohérents : laisse au moins 0,2 pH et 20 mV d’écart.',
+  mode_auto: 'Coupe d’abord le dosage automatique.', pompe_occupee: 'Une pompe tourne déjà.', instable: 'La mesure bouge encore. Attends qu’elle se stabilise.',
+  pente_anormale: 'Écart anormal entre les deux solutions : sonde usée, solutions inversées ou câblage à revoir.', points_identiques: 'Les deux solutions donnent la même tension : sonde ou câblage à vérifier.',
+  aucun_point: 'Aucun point enregistré.', reseau_non_configure: 'Règle d’abord le Wi-Fi et l’adresse email.', inconnue: 'Le firmware de la carte est trop ancien : installe la version 3.'
+};
+const errText = e => ERR[e && e.message] || 'Échec : ' + (e && e.message || 'inconnu');
+
+window.onBleData = text => {
+  let m; try { m = JSON.parse(text); } catch (e) { return; }
+  if (m.live) { S.live = m; S.liveAt = Date.now(); refresh('live'); return; }
+  if (m.sync === 'b') { receiveBatch(m.d); return; }
+  if (m.resp === 'sync_request' && m.status === 'done') { finishSync(m.n); return; }
+  if (m.resp === 'alert') { addAlert(m); return; }
+  if (m.resp === 'dose') { toast('Injection ' + PUMP_FR[PUMPS.indexOf(m.p)] + ' : ' + nf(m.ms / 1000, 1) + ' s'); return; }
+  if (m.resp === 'status') { S.status = m; if (m.log > 0 && Date.now() - S.lastSync > 60000) startSync(); refresh('status'); }
+  if (m.resp === 'config') { S.config = m; if (!S.demo) store.set('config', m); refresh('config'); }
+  const w = waits[m.resp];
+  if (w) { clearTimeout(w.t); delete waits[m.resp]; m.status === 'ok' ? w.ok(m) : w.no(new Error(m.why || 'erreur')); }
+};
+window.onBleState = json => {
+  const { state, detail } = JSON.parse(json);
+  if (state === 'connected') { S.conn = 'on'; S.tries = 0; S.addr = detail; store.set('addr', detail); afterConnect(); }
+  else if (state === 'connecting') S.conn = 'wait';
+  else if (state === 'scanning') { S.conn = 'scan'; S.found = []; }
+  else if (state === 'scan_end') { if (S.conn === 'scan') S.conn = 'off'; }
+  else if (state === 'error') { S.conn = 'off'; toast(detail === 'permission' ? 'Autorise « Appareils à proximité » pour trouver la carte.' : detail === 'bluetooth' ? 'Active le Bluetooth du téléphone.' : 'Recherche impossible (' + detail + ').'); }
+  else if (state === 'disconnected') {
+    S.conn = 'off'; S.live = null; S.syncing = false; dropWaits();
+    if (detail !== 'user') reconnectLater();
+  }
+  refresh('conn');
+};
+window.onBleFound = json => { const d = JSON.parse(json); const i = S.found.findIndex(x => x.addr === d.addr); i < 0 ? S.found.push(d) : S.found[i] = d; refresh('conn'); };
+window.onForeground = v => { S.fg = v === 'true'; if (S.conn === 'on') link.send({ cmd: 'live', on: S.fg }); else if (S.fg && !S.demo && S.conn === 'off' && S.addr) { S.tries = 0; reconnectLater(300); } };
+function dropWaits() { for (const k in waits) { clearTimeout(waits[k].t); waits[k].no(new Error('hors_ligne')); delete waits[k]; } }
+let recT;
+function reconnectLater(ms) {
+  clearTimeout(recT); if (!S.addr || !native || S.demo || !S.fg || S.tries > 8) return;
+  recT = setTimeout(() => { if (S.conn === 'off' && !S.demo && S.fg) { S.tries++; native.connect(S.addr); } }, ms || Math.min(30000, 3000 * (S.tries + 1)));
+}
+async function afterConnect() {
+  try {
+    await request({ cmd: 'set_time', unix: Math.floor(Date.now() / 1000) });
+    await request({ cmd: 'get_config' }, 'config'); await request({ cmd: 'get_status' }, 'status');
+    link.send({ cmd: 'get_alerts' }); link.send({ cmd: 'live', on: true });
+  } catch (e) { toast(errText(e)); }
+}
+setInterval(() => { if (S.conn === 'on' && S.fg) link.send({ cmd: 'live', on: true }); }, 120000);
+
+// ---------------------------------------------------------------- Historique : [ts, ph, redox, temp, drapeaux]
+function decodeBatch(b64) {
+  const raw = atob(b64), dv = new DataView(new ArrayBuffer(raw.length)), out = [];
+  for (let i = 0; i < raw.length; i++) dv.setUint8(i, raw.charCodeAt(i));
+  const g = v => v === -32768 ? null : v;
+  for (let o = 0; o + 12 <= raw.length; o += 12) {
+    const p = g(dv.getInt16(o + 4, true)), r = g(dv.getInt16(o + 6, true)), t = g(dv.getInt16(o + 8, true));
+    out.push([dv.getUint32(o, true), p == null ? null : p / 100, r, t == null ? null : t / 10, dv.getUint16(o + 10, true)]);
+  }
+  return out;
+}
+const toLine = r => r.map(v => v == null ? '' : v).join(';') + '\n';
+function parseCsv(txt) {
+  const out = [];
+  for (const l of txt.split(/\r?\n/)) {
+    const c = l.split(';'), ts = Number(c[0]); if (!(ts > 1e9) || c.length < 4) continue;
+    const n = s => s === '' || s == null ? null : isNaN(Number(s.replace(',', '.'))) ? null : Number(s.replace(',', '.'));
+    out.push([ts, n(c[1]), n(c[2]), n(c[3]), Number(c[4]) || 0]);
+  }
+  return out;
+}
+/** Ajoute des mesures sans doublon. Retourne false si l'écriture sur le téléphone a échoué. */
+function addRecords(list) {
+  const fresh = list.filter(r => r[0] > 1e9 && !S.keys.has(r[0]) && S.keys.add(r[0]));
+  if (!fresh.length) return true;
+  if (!S.demo && native && !native.appendHistory(fresh.map(toLine).join(''))) { fresh.forEach(r => S.keys.delete(r[0])); return false; }
+  const sorted = !S.hist.length || fresh[0][0] > S.hist[S.hist.length - 1][0];
+  for (const r of fresh) S.hist.push(r);
+  if (!sorted || fresh.length > 1) S.hist.sort((a, b) => a[0] - b[0]);
+  return true;
+}
+function loadHistory() { S.hist = []; S.keys = new Set(); const t = native ? native.readHistory() : ''; for (const r of parseCsv(t)) if (!S.keys.has(r[0])) { S.keys.add(r[0]); S.hist.push(r); } S.hist.sort((a, b) => a[0] - b[0]); }
+let batch = [];
+function startSync() { if (S.syncing && Date.now() - S.lastSync < 120000) return; S.syncing = true; S.lastSync = Date.now(); batch = []; link.send({ cmd: 'sync_request', v: 2 }); }
+function receiveBatch(d) { try { for (const r of decodeBatch(d)) batch.push(r); } catch (e) { /* compte faux : la carte gardera tout */ } }
+function finishSync(n) {
+  S.syncing = false; const got = batch.length, ok = got === n && addRecords(batch); batch = [];
+  if (ok && n > 0) link.send({ cmd: 'sync_ack', n });       // la carte n'efface que si tout est bien écrit ici
+  refresh('hist');
+}
+
+// ---------------------------------------------------------------- Alertes
+const ALERT = {
+  ph_high: ['pH trop haut', v => 'Mesuré ' + nf(v, 2)], ph_low: ['pH trop bas', v => 'Mesuré ' + nf(v, 2)], redox_low: ['Redox trop bas', v => 'Mesuré ' + nf(v) + ' mV'], redox_high: ['Redox trop haut', v => 'Mesuré ' + nf(v) + ' mV'],
+  sonde_ph: ['Sonde pH en défaut', () => 'Valeur impossible : le dosage pH est bloqué. Vérifie la prise BNC et le câblage.'], sonde_redox: ['Sonde Redox en défaut', () => 'Valeur impossible : le dosage de chlore est bloqué. Vérifie la prise BNC et le câblage.'],
+  debit: ['Plus de circulation d’eau', () => 'Une injection a été coupée.']
+};
+PUMPS.forEach((p, i) => {
+  ALERT['bidon_' + p] = ['Bidon ' + PUMP_FR[i] + ' presque vide', v => 'Il reste environ ' + nf(v) + ' mL.'];
+  ALERT['sans_effet_' + p] = [PUMP_FR[i] + ' : doses sans effet', () => 'Dosage bloqué après 6 doses. Vérifie le bidon, les tuyaux et la sonde, puis débloque.'];
+  ALERT['max_jour_' + p] = [PUMP_FR[i] + ' : maximum du jour atteint', () => 'Le dosage reprendra demain. Contrôle l’eau avec un test manuel.'];
+});
+function addAlert(m) {
+  const ts = m.ts || Math.floor(Date.now() / 1000);
+  if (S.alerts.some(a => a.type === m.type && Math.abs(a.ts - ts) < 5) || (m.old && !m.ts)) return;
+  S.alerts.unshift({ type: m.type, v: m.value, ts }); S.alerts.sort((a, b) => b.ts - a.ts); S.alerts.length = Math.min(S.alerts.length, 200);
+  if (!S.demo) store.set('alerts', S.alerts);
+  if (!m.old) toast((ALERT[m.type] || [m.type])[0]);
+  refresh('alerts');
+}

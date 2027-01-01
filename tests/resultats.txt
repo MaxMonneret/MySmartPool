@@ -1,0 +1,41 @@
+OK     relais coupes au demarrage
+OK     aucune dose sans mode automatique
+OK     aucune dose sans etalonnage, meme en auto
+OK     point refuse pendant que la mesure bouge
+OK     aucune dose pendant l'etalonnage (sonde dans pH 4)
+OK     etalonnages 2 points enregistres
+OK     pH lu a 0,05 pres
+OK     Redox lu a 5 mV pres
+OK     eau dans la plage : aucune dose en 2 h
+OK     panne reelle (Redox a 0,25 V, soit l'ancien -1400) : pas de chlore en 1 h
+OK     alerte sonde Redox envoyee
+OK     sonde Redox coupee ou saturee : pas de chlore
+OK     pH haut depuis 50 s : on attend
+OK     pH haut confirme : 1 dose d'acide
+OK     pas de 2e dose pendant le melange (10 min)
+OK     dose par defaut = 3,0 s
+OK     6 doses sans effet : blocage
+OK     alerte sans effet envoyee
+OK     une dose ne depasse jamais 30 s
+OK     maximum journalier de 300 s respecte
+OK     maximum atteint : injections arretees et alerte
+       pompe acide : 270 s injectees, compteur 300 s
+OK     compteur du jour conserve apres redemarrage
+OK     boucle bloquee 2 min : la pompe s'arrete quand meme a l'heure
+OK     pH et chlore hors plage : doses alternees
+OK     jamais deux pompes en meme temps
+OK     pas de circulation : aucune dose
+OK     circulation perdue pendant une dose : arret immediat
+OK     marche manuelle
+OK     STOP coupe la pompe et le mode auto
+OK     duree manuelle excessive refusee
+OK     seuils incoherents refuses
+       MTU 247 : 166 mesures, 166 recues
+OK     historique complet transfere
+       MTU 23 : 166 mesures, 166 recues
+OK     historique complet transfere
+OK     mauvais compte recu : rien n'est efface
+OK     bon compte : journal purge
+OK     mot de passe avec guillemets conserve
+
+36 controles, 0 echec(s)
