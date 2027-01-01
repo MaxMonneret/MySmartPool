@@ -10,7 +10,8 @@ Android 7 ou plus récent. Ouvre le lien sur le téléphone, autorise l'installa
 
 ## Contenu
 
-- [`docs/Dossier_MySmartPool.pdf`](docs/Dossier_MySmartPool.pdf) : guide complet, à lire en premier
+- [`docs/Guide_montage_et_essais.pdf`](docs/Guide_montage_et_essais.pdf) : montage illustré pas à pas, essais à cocher, produits
+- [`docs/Dossier_MySmartPool.pdf`](docs/Dossier_MySmartPool.pdf) : dossier technique et dépannage
 - [`firmware/MySmartPool_v3`](firmware/MySmartPool_v3) : code pour ESP32 DevKit, Arduino Nano ESP32 ou TTGO T-Call V1.3 ([câblage](schemas/schema_tcall.png), enlever les barres devant `#define CARTE_TCALL`)
 - [`firmware/MySmartPool_Nano`](firmware/MySmartPool_Nano) : code pour Arduino Nano classique + HM-10 ([câblage](schemas/schema_nano_hm10.png))
 - [`schemas/`](schemas) : câblage de la carte, des pompes et du bassin
