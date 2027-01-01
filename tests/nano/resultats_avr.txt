@@ -1,0 +1,26 @@
+OK     relais au repos au demarrage
+OK     configuration complete, bruit du HM-10 ignore
+OK     heure acceptee
+OK     commande longue (150 caracteres) recue
+OK     valeurs memorisees
+OK     mesures en direct et etat
+OK     commande recue pendant l'envoi des mesures
+OK     pompe chlore en marche
+OK     les deux autres a l'arret
+OK     arret a 5 s
+       duree mesuree : 4.999 s
+OK     STOP immediat
+OK     point pH 7
+OK     point refuse tant que la mesure bouge
+OK     point pH 4
+OK     etalonnage pH enregistre
+OK     pH 8,2 : pas de dose avant confirmation
+OK     melange respecte apres la marche manuelle
+OK     puis une dose d'acide
+OK     dose plafonnee a 30 s
+OK     arret a 30 s
+       duree mesuree : 29.989 s
+OK     sonde Redox en panne : chlore bloque
+OK     temps de melange respecte
+OK     jamais deux pompes ensemble
+Tous les controles reussis

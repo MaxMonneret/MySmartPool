@@ -24,18 +24,19 @@ OK     compteur du jour conserve apres redemarrage
 OK     boucle bloquee 2 min : la pompe s'arrete quand meme a l'heure
 OK     pH et chlore hors plage : doses alternees
 OK     jamais deux pompes en meme temps
+OK     pompe arretee pendant la lecture des sondes : melange respecte
 OK     pas de circulation : aucune dose
 OK     circulation perdue pendant une dose : arret immediat
 OK     marche manuelle
 OK     STOP coupe la pompe et le mode auto
 OK     duree manuelle excessive refusee
 OK     seuils incoherents refuses
-       MTU 247 : 166 mesures, 166 recues
+       MTU 247 : 168 mesures, 168 recues
 OK     historique complet transfere
-       MTU 23 : 166 mesures, 166 recues
+       MTU 23 : 168 mesures, 168 recues
 OK     historique complet transfere
 OK     mauvais compte recu : rien n'est efface
 OK     bon compte : journal purge
 OK     mot de passe avec guillemets conserve
 
-36 controles, 0 echec(s)
+37 controles, 0 echec(s)

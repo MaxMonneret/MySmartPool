@@ -33,6 +33,10 @@ class Ble {
     }
     private static UUID u(String tail) { return UUID.fromString("0fd7a1d0-1f4a-4c6e-9b2a-7e3c5a1b" + tail); }
     private static final UUID SVC = u("0001"), CMD = u("0006"), RESP = u("0007");
+    // Module HM-10 (ou AT-09, BT05) branché sur un Arduino Nano classique
+    private static final UUID HM_SVC = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb"), HM_CHR = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
+    private static final int HM_CHUNK = 20;
+    private UUID respUuid = RESP; private boolean hm = false;
     private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
     private final Context ctx; private final Listener out;
@@ -55,7 +59,8 @@ class Ble {
     private final ScanCallback scanCb = new ScanCallback() {
         @Override public void onScanResult(int type, ScanResult r) {
             String n = r.getScanRecord() != null ? r.getScanRecord().getDeviceName() : null;
-            out.onBleFound(r.getDevice().getAddress(), n == null ? "MySmartPool" : n, r.getRssi());
+            boolean nano = r.getScanRecord() != null && r.getScanRecord().getServiceUuids() != null && r.getScanRecord().getServiceUuids().contains(new android.os.ParcelUuid(HM_SVC));
+            out.onBleFound(r.getDevice().getAddress(), nano ? "Nano (" + (n == null ? "HM-10" : n.trim()) + ")" : n == null ? "MySmartPool" : n, r.getRssi());
         }
         @Override public void onScanFailed(int code) { out.onBleState("error", "scan " + code); }
     };
@@ -65,6 +70,7 @@ class Ble {
         if (scanner == null) { out.onBleState("error", "bluetooth"); return; }
         ArrayList<ScanFilter> f = new ArrayList<ScanFilter>();
         f.add(new ScanFilter.Builder().setServiceUuid(new android.os.ParcelUuid(SVC)).build());
+        f.add(new ScanFilter.Builder().setServiceUuid(new android.os.ParcelUuid(HM_SVC)).build());
         try { scanner.startScan(f, new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scanCb); }
         catch (Exception e) { out.onBleState("error", "permission"); return; }
         out.onBleState("scanning", "");
@@ -127,9 +133,11 @@ class Ble {
         @Override public void onMtuChanged(final BluetoothGatt g, int mtu, int status) { ui(new Runnable() { @Override public void run() { if (g == gatt) discover(); } }); }
         @Override public void onServicesDiscovered(final BluetoothGatt g, final int status) { ui(new Runnable() { @Override public void run() {
             if (g != gatt) return;
-            BluetoothGattService s = gatt.getService(SVC);
-            BluetoothGattCharacteristic resp = s == null ? null : s.getCharacteristic(RESP);
-            cmd = s == null ? null : s.getCharacteristic(CMD);
+            BluetoothGattService s = gatt.getService(SVC); hm = s == null;
+            if (hm) s = gatt.getService(HM_SVC);
+            respUuid = hm ? HM_CHR : RESP;
+            BluetoothGattCharacteristic resp = s == null ? null : s.getCharacteristic(respUuid);
+            cmd = s == null ? null : s.getCharacteristic(hm ? HM_CHR : CMD);
             BluetoothGattDescriptor d = resp == null ? null : resp.getDescriptor(CCCD);
             if (cmd == null || d == null) { retryOrFail("profil"); return; }
             gatt.setCharacteristicNotification(resp, true);
@@ -146,7 +154,7 @@ class Ble {
             disarm(); writing = false; queue.poll(); pump();
         } }); }
         @Override public void onCharacteristicChanged(final BluetoothGatt g, BluetoothGattCharacteristic c) {
-            if (!RESP.equals(c.getUuid())) return;
+            if (!respUuid.equals(c.getUuid())) return;
             byte[] v = c.getValue(); if (v == null) return;
             final byte[] copy = v.clone();
             ui(new Runnable() { @Override public void run() { if (g == gatt) feed(copy); } });
@@ -181,7 +189,11 @@ class Ble {
         if (!readyFlag) return false;
         h.post(new Runnable() { @Override public void run() {
             if (!ready) return;
-            try { queue.add(json.getBytes("UTF-8")); } catch (Exception e) { return; }
+            try {
+                byte[] b = json.getBytes("UTF-8");
+                if (!hm) queue.add(b);        // le HM-10 n'accepte que 20 octets par écriture
+                else for (int i = 0; i < b.length; i += HM_CHUNK) queue.add(java.util.Arrays.copyOfRange(b, i, Math.min(b.length, i + HM_CHUNK)));
+            } catch (Exception e) { return; }
             pump();
         } });
         return true;
@@ -190,7 +202,7 @@ class Ble {
         if (!ready || writing || queue.isEmpty()) return;
         writing = true;
         cmd.setValue(queue.peek());
-        cmd.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        cmd.setWriteType(hm ? BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE : BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
         arm(writeTimeout, 8000);
         if (!gatt.writeCharacteristic(cmd)) {
             disarm(); writing = false;

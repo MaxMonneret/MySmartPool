@@ -7,10 +7,10 @@ const store = { get(k, d) { try { const v = localStorage.getItem(k); return v ==
 const S = {
   conn: 'off', demo: false, found: [], live: null, liveAt: 0, status: null, lastSync: 0, syncing: false, syncRx: 0, fg: true, tries: 0,
   config: store.get('config', null), addr: store.get('addr', null), alerts: store.get('alerts', []), seen: store.get('seen', 0),
-  hist: [], keys: new Set()
+  hist: [], keys: new Set(), unit: store.get('unit', 'C'), pending: store.get('pending', {})
 };
 const PUMPS = ['ph_minus', 'ph_plus', 'chlore'], PUMP_FR = ['pH−', 'pH+', 'Chlore'];
-const DEF = { ph_low: 6.8, ph_high: 7.8, redox_low: 500, redox_high: 750 };
+const DEF = { ph_low: 7.4, ph_high: 7.9, redox_low: 470, redox_high: 780, minutes: 1, alerts: true, flow_en: false, mix: 10, maxs: 300, vol: 60, rate: [10, 10, 15], flow: [80, 80, 80], tank: [5000, 5000, 5000], ssid: '', to: '', from: '' };
 const cfg = () => Object.assign({}, DEF, S.config || {});
 
 // ---------------------------------------------------------------- Liaison carte
@@ -31,18 +31,18 @@ const ERR = {
   parametre: 'Valeur refusée par la carte : hors limites.', seuils: 'Seuils incohérents : laisse au moins 0,2 pH et 20 mV d’écart.',
   mode_auto: 'Coupe d’abord le dosage automatique.', pompe_occupee: 'Une pompe tourne déjà.', instable: 'La mesure bouge encore. Attends qu’elle se stabilise.',
   pente_anormale: 'Écart anormal entre les deux solutions : sonde usée, solutions inversées ou câblage à revoir.', points_identiques: 'Les deux solutions donnent la même tension : sonde ou câblage à vérifier.',
-  aucun_point: 'Aucun point enregistré.', reseau_non_configure: 'Règle d’abord le Wi-Fi et l’adresse email.', inconnue: 'Le firmware de la carte est trop ancien : installe la version 3.'
+  aucun_point: 'Aucun point enregistré.', reseau_non_configure: 'Règle d’abord le Wi-Fi et l’adresse email.', sans_wifi: 'Le Nano n’a pas de Wi-Fi : pas d’envoi d’email.', inconnue: 'Le firmware de la carte est trop ancien : installe la version 3.'
 };
 const errText = e => ERR[e && e.message] || 'Échec : ' + (e && e.message || 'inconnu');
 
 window.onBleData = text => {
   let m; try { m = JSON.parse(text); } catch (e) { return; }
-  if (m.live) { S.live = m; S.liveAt = Date.now(); refresh('live'); return; }
+  if (m.live) { S.live = m; S.liveAt = Date.now(); recordLive(m); refresh('live'); return; }
   if (m.sync === 'b') { receiveBatch(m.d); return; }
   if (m.resp === 'sync_request' && m.status === 'done') { finishSync(m.n); return; }
   if (m.resp === 'alert') { addAlert(m); return; }
   if (m.resp === 'dose') { toast('Injection ' + PUMP_FR[PUMPS.indexOf(m.p)] + ' : ' + nf(m.ms / 1000, 1) + ' s'); return; }
-  if (m.resp === 'status') { S.status = m; if (m.log > 0 && Date.now() - S.lastSync > 60000) startSync(); refresh('status'); }
+  if (m.resp === 'status') { S.status = m; if (!S.demo) store.set('cal', { cal_ph: m.cal_ph, cal_rx: m.cal_rx, cd_ph: m.cd_ph, cd_rx: m.cd_rx }); if (m.log > 0 && Date.now() - S.lastSync > 60000) startSync(); refresh('status'); }
   if (m.resp === 'config') { S.config = m; if (!S.demo) store.set('config', m); refresh('config'); }
   const w = waits[m.resp];
   if (w) { clearTimeout(w.t); delete waits[m.resp]; m.status === 'ok' ? w.ok(m) : w.no(new Error(m.why || 'erreur')); }
@@ -68,11 +68,19 @@ function reconnectLater(ms) {
   clearTimeout(recT); if (!S.addr || !native || S.demo || !S.fg || S.tries > 8) return;
   recT = setTimeout(() => { if (S.conn === 'off' && !S.demo && S.fg) { S.tries++; native.connect(S.addr); } }, ms || Math.min(30000, 3000 * (S.tries + 1)));
 }
+/** Réglages modifiés hors ligne : envoyés dès que la carte est là. */
+async function pushPending() {
+  for (const k of Object.keys(S.pending)) {
+    try { await request(S.pending[k]); } catch (e) { if (e.message === 'hors_ligne' || e.message === 'delai') throw e; toast(errText(e)); }
+    delete S.pending[k]; store.set('pending', S.pending);
+  }
+}
 async function afterConnect() {
   try {
     await request({ cmd: 'set_time', unix: Math.floor(Date.now() / 1000) });
+    if (!S.demo) await pushPending();
     await request({ cmd: 'get_config' }, 'config'); await request({ cmd: 'get_status' }, 'status');
-    link.send({ cmd: 'get_alerts' }); link.send({ cmd: 'live', on: true });
+    await request({ cmd: 'live', on: true }); if (!isNano()) link.send({ cmd: 'get_alerts' });
   } catch (e) { toast(errText(e)); }
 }
 setInterval(() => { if (S.conn === 'on' && S.fg) link.send({ cmd: 'live', on: true }); }, 120000);
@@ -116,6 +124,15 @@ function finishSync(n) {
   S.syncing = false; const got = batch.length, ok = got === n && addRecords(batch); batch = [];
   if (ok && n > 0) link.send({ cmd: 'sync_ack', n });       // la carte n'efface que si tout est bien écrit ici
   refresh('hist');
+}
+
+/** Le Nano ne garde pas d'historique : l'appli enregistre elle-même les mesures reçues. */
+const isNano = () => !!(S.status && S.status.board === 'nano');
+let lastRec = 0;
+function recordLive(m, force) {
+  if (!isNano() || !S.status) return; const now = Math.floor(Date.now() / 1000);
+  if (!force && now - lastRec < cfg().minutes * 60) return;
+  lastRec = now; if (!addRecords([[now, m.ph, m.rx, m.t, (m.pf ? 1 : 0) | (m.rf ? 2 : 0) | (cal ? 4 : 0)]])) toast('Écriture impossible sur le téléphone.');
 }
 
 // ---------------------------------------------------------------- Alertes

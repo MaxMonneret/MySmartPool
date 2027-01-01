@@ -21,7 +21,7 @@ void calib(){
   cmd("{\"cmd\":\"cal_start\",\"probe\":\"redox\"}");g_mv[PIN_RX]=rxmv(0);run(15);cmd("{\"cmd\":\"cal_point\",\"probe\":\"redox\",\"buffer\":0}");g_mv[PIN_RX]=rxmv(470);run(15);cmd("{\"cmd\":\"cal_point\",\"probe\":\"redox\",\"buffer\":470}");cmd("{\"cmd\":\"cal_save\",\"probe\":\"redox\"}");}
 void set(float ph,float r){g_mv[PIN_PH]=phmv(ph);g_mv[PIN_RX]=rxmv(r);}
 int main(){
-  srand(1);g_pin[PIN_FLOW]=HIGH;set(8.4,300);setup();onRelay();CHECK(!on(0)&&!on(1)&&!on(2),"relais coupes au demarrage");
+  srand(1);g_pin[PIN_FLOW]=HIGH;set(8.4,300);setup();cfg.phLow=6.8f;cfg.phHigh=7.8f;cfg.rxLow=500;cfg.rxHigh=750;cfg.intervalMin=5;onRelay();CHECK(!on(0)&&!on(1)&&!on(2),"relais coupes au demarrage");
   run(1800);CHECK(starts[0]+starts[1]+starts[2]==0,"aucune dose sans mode automatique");
   con();cmd("{\"cmd\":\"set_time\",\"unix\":1798800000}");cmd("{\"cmd\":\"set_mode\",\"auto\":true}");run(1800);CHECK(starts[0]+starts[1]+starts[2]==0,"aucune dose sans etalonnage, meme en auto");
   calib();CHECK(starts[0]+starts[1]+starts[2]==0,"aucune dose pendant l'etalonnage (sonde dans pH 4)");
@@ -41,6 +41,7 @@ int main(){
   st.dayMs[0]=0;for(int i=0;i<3;i++){track[i]=Track();}cmd("{\"cmd\":\"unlock\"}");set(7.3,620);run(700);clr();set(8.3,620);while(!on(0)&&g_ms<4e9)loop();delay(120000);CHECK(!on(0)&&longest<=30020,"boucle bloquee 2 min : la pompe s'arrete quand meme a l'heure");
   // alternance pH / chlore
   set(8.3,350);for(auto&t:track)t=Track();clr();run(3*660);CHECK(starts[0]&&starts[2],"pH et chlore hors plage : doses alternees");CHECK(!two,"jamais deux pompes en meme temps");
+  { pumpEver=true; lastPumpEnd=(uint32_t)g_ms+12; CHECK(mixLeft((uint32_t)g_ms)>=599,"pompe arretee pendant la lecture des sondes : melange respecte"); run(601); }
   // debit
   cmd("{\"cmd\":\"set_safety\",\"mix\":10,\"maxs\":300,\"flow_en\":true}");g_pin[PIN_FLOW]=HIGH;for(auto&t:track)t=Track();clr();run(1500);CHECK(starts[0]+starts[2]==0,"pas de circulation : aucune dose");
   g_pin[PIN_FLOW]=LOW;while(!on(0)&&!on(2))loop();run(2);g_pin[PIN_FLOW]=HIGH;run(0.1);CHECK(!on(0)&&!on(2),"circulation perdue pendant une dose : arret immediat");g_pin[PIN_FLOW]=LOW;

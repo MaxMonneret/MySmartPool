@@ -1,17 +1,18 @@
 # MySmartPool 3
 
-Régulation de piscine à monter soi-même : une carte ESP32 mesure le pH, le Redox et la température, pilote trois pompes doseuses et parle à une appli Android en Bluetooth.
+Régulation de piscine à monter soi-même : une carte ESP32 (ou un Arduino Nano avec un module HM-10) mesure le pH, le Redox et la température, pilote trois pompes doseuses et parle à une appli Android en Bluetooth.
 
 ## [Installer l'appli Android](https://maxmonneret.github.io/MySmartPool/)
 
 Android 7 ou plus récent. Ouvre le lien sur le téléphone, autorise l'installation, puis **Connecter la carte > Essayer la démo** pour découvrir l'appli sans matériel.
 
-<p><img src="docs/ecran-bassin.png" width="230" alt="Écran Bassin"> <img src="docs/ecran-historique.png" width="230" alt="Écran Historique"> <img src="docs/ecran-etalonnage.png" width="230" alt="Écran Étalonnage"></p>
+<p><img src="docs/ecran-bassin.png" width="230" alt="Écran Accueil"> <img src="docs/ecran-historique.png" width="230" alt="Écran Historique"> <img src="docs/ecran-parametres.png" width="230" alt="Écran Paramètres"></p>
 
 ## Contenu
 
 - [`docs/Dossier_MySmartPool.pdf`](docs/Dossier_MySmartPool.pdf) : guide complet, à lire en premier
-- [`firmware/`](firmware/MySmartPool_v3) : code pour ESP32 DevKit ou Arduino Nano ESP32
+- [`firmware/MySmartPool_v3`](firmware/MySmartPool_v3) : code pour ESP32 DevKit ou Arduino Nano ESP32
+- [`firmware/MySmartPool_Nano`](firmware/MySmartPool_Nano) : code pour Arduino Nano classique + HM-10 ([câblage](schemas/schema_nano_hm10.png))
 - [`schemas/`](schemas) : câblage de la carte, des pompes et du bassin
 - [`boitiers-3d/`](boitiers-3d) : boîtiers à imprimer (STL et STEP)
 - [`app/`](app) : code source de l'appli, construite par `build.sh`
@@ -20,11 +21,13 @@ Android 7 ou plus récent. Ouvre le lien sur le téléphone, autorise l'installa
 
 ## Flasher la carte
 
-Partition Scheme « Huge APP (3MB No OTA/1MB SPIFFS) ». Bibliothèques : ReadyMail, OneWire, DallasTemperature.
+ESP32 : Partition Scheme « Huge APP (3MB No OTA/1MB SPIFFS) ». Bibliothèques : ReadyMail, OneWire, DallasTemperature.
+
+Nano : carte « Arduino Nano », fil D0 débranché pendant le téléversement. Bibliothèques : OneWire, DallasTemperature.
 
 ## État
 
-Prototype. Le firmware passe 36 contrôles en simulation, mais n'a pas encore été validé sur une carte réelle, et la liaison Bluetooth reste à tester. Les cotes des modules électroniques dans les boîtiers sont estimées.
+Prototype. Les firmwares passent 37 (ESP32) et 23 (Nano) contrôles en simulation, mais n'ont pas encore été validés sur une carte réelle, et la liaison Bluetooth reste à tester. Les cotes des modules électroniques dans les boîtiers sont estimées.
 
 ## Sécurité
 

@@ -1,10 +1,10 @@
 /*
  * ============================================================================
- *  MySmartPool v3 — Régulation pH / chlore de piscine, Bluetooth + Wi-Fi
+ *  MySmartPool v3.1 — Régulation pH / chlore de piscine, Bluetooth + Wi-Fi
  * ============================================================================
  *  CARTES : ESP32 DevKit (WROOM-32, 30 ou 38 broches)  -> "ESP32 Dev Module"
  *           Arduino Nano ESP32                         -> "Arduino Nano ESP32"
- *  Un Arduino Nano classique (ATmega328) n'a PAS de Bluetooth : il ne convient pas.
+ *  Arduino Nano classique : utiliser MySmartPool_Nano.ino avec un module HM-10.
  *
  *  BIBLIOTHÈQUES (Outils > Gérer les bibliothèques) :
  *    - ReadyMail          (Mobizt)
@@ -56,7 +56,7 @@
 #define ENABLE_SMTP
 #include <ReadyMail.h>
 
-#define FW_VERSION "3.0"
+#define FW_VERSION "3.1"
 
 // ---------------------------------------------------------------------------
 //  Broches
@@ -127,9 +127,9 @@ void defaultConfig() {
   memset(&cfg, 0, sizeof(cfg));
   cfg.magic = CONFIG_MAGIC;
   cfg.autoMode = false; cfg.alerts = true; cfg.flowSensor = false; cfg.dosing = false;
-  cfg.phLow = 6.8f; cfg.phHigh = 7.8f; cfg.rxLow = 500; cfg.rxHigh = 750;
-  cfg.intervalMin = 5; cfg.mixMin = 10; cfg.maxDaySec = 300;
-  cfg.volume = 30;
+  cfg.phLow = 7.4f; cfg.phHigh = 7.9f; cfg.rxLow = 470; cfg.rxHigh = 780;
+  cfg.intervalMin = 1; cfg.mixMin = 10; cfg.maxDaySec = 300;
+  cfg.volume = 60;
   cfg.rate[ACID] = 10; cfg.rate[BASE] = 10; cfg.rate[CHLORE] = 15;
   for (int i = 0; i < 3; i++) { cfg.flow[i] = 80; cfg.tank[i] = 5000; }
   // Avant étalonnage : PH4502C centré sur 2,5 V, ramené à 1,667 V par le pont 10k/20k.
@@ -175,6 +175,13 @@ portMUX_TYPE pumpMux = portMUX_INITIALIZER_UNLOCKED;
 volatile uint8_t  pumpActive = NO_PUMP;
 volatile uint32_t pumpStart = 0, pumpMs = 0, lastPumpEnd = 0;
 volatile bool     pumpManual = false, pumpEver = false, pumpCut = false;
+
+/// Secondes de mélange restantes. Comparaison signée : la pompe peut s'arrêter juste APRÈS la lecture de now.
+uint32_t mixLeft(uint32_t now) {
+  if (!pumpEver) return 0;
+  int32_t left = (int32_t)(cfg.mixMin * 60000UL) - (int32_t)(now - lastPumpEnd);
+  return left > 0 ? left / 1000 + 1 : 0;
+}
 
 bool flowOk() { return !cfg.flowSensor || digitalRead(PIN_FLOW) == LOW; }
 
@@ -621,7 +628,7 @@ const char* commonBlock(uint32_t now) {
   if (now < WARMUP_MS) return "demarrage";
   if (!flowWas || now - flowSince < FLOW_STABLE_MS) return "debit";
   if (pumpActive != NO_PUMP) return "injection";
-  if (pumpEver && now - lastPumpEnd < cfg.mixMin * 60000UL) return "melange";
+  if (mixLeft(now)) return "melange";
   return nullptr;
 }
 void setOut(uint8_t p, bool out, uint32_t now) {
@@ -745,7 +752,7 @@ void sendLive() {
 String arr(float a, float b, float c, int d) { return "[" + String(a, d) + "," + String(b, d) + "," + String(c, d) + "]"; }
 void sendStatus() {
   uint32_t now = millis();
-  uint32_t mix = pumpEver && now - lastPumpEnd < cfg.mixMin * 60000UL ? (cfg.mixMin * 60000UL - (now - lastPumpEnd)) / 1000 : 0;
+  uint32_t mix = mixLeft(now);
   sendResponse("status", true, "\"fw\":\"" FW_VERSION "\",\"up\":" + String(now / 1000) + ",\"auto\":" + (cfg.autoMode ? "true" : "false")
     + ",\"why_ph\":\"" + String(whyPh ? whyPh : "") + "\",\"why_rx\":\"" + String(whyRx ? whyRx : "") + "\",\"mix\":" + String(mix)
     + ",\"day\":" + arr(st.dayMs[0] / 1000.0f, st.dayMs[1] / 1000.0f, st.dayMs[2] / 1000.0f, 0)
@@ -978,6 +985,7 @@ void loop() {
     updateProbe(rxP, PIN_RX, cfg.rx, 100.0f, 950.0f);
     if (calActive && now - calSince > CAL_TIMEOUT_MS) { calActive = false; calPh.n = calRx.n = 0; }
     checkDay();
+    if (pumpEver && pumpActive == NO_PUMP && (int32_t)(now - lastPumpEnd) > 86400000L) pumpEver = false;
     regulate(now);
     if (liveOn && now - liveSince > 300000UL) liveOn = false;
     if (liveOn) sendLive();
