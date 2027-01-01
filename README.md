@@ -17,7 +17,8 @@ Android 7 ou plus récent. Ouvre le lien sur le téléphone, autorise l'installa
 - [`firmware/MySmartPool_Nano`](firmware/MySmartPool_Nano) : code pour Arduino Nano classique + HM-10 ([câblage](schemas/schema_nano_hm10.png))
 - [`supabase/`](supabase) : base du suivi en ligne (facultatif), la carte y envoie mesures et injections, sans jamais en recevoir d'ordre
 - [`schemas/`](schemas) : câblage de la carte, des pompes et du bassin
-- [`boitiers-3d/`](boitiers-3d) : boîtiers à imprimer (STL et STEP)
+- [`boitiers-3d/`](boitiers-3d) : boîtier tout en un à imprimer, STL numérotés dans l’ordre et STEP
+- [`decoupe-laser/`](decoupe-laser) : DXF et SVG pour réutiliser une boîte étanche 200 × 120 × 75, façade au logo MRT
 - [`app/`](app) : code source de l'appli, construite par `build.sh`
 - `publier-site.sh` : met en ligne la page d'installation (`site/`)
 - [`tests/`](tests) : simulateur du firmware
