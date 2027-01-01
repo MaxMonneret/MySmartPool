@@ -10,7 +10,7 @@ const S = {
   hist: [], keys: new Set(), unit: store.get('unit', 'C'), pending: store.get('pending', {})
 };
 const PUMPS = ['ph_minus', 'ph_plus', 'chlore'], PUMP_FR = ['pH−', 'pH+', 'Chlore'];
-const DEF = { ph_low: 7.4, ph_high: 7.9, redox_low: 470, redox_high: 780, minutes: 1, alerts: true, flow_en: false, mix: 10, maxs: 300, vol: 60, rate: [10, 10, 15], flow: [80, 80, 80], tank: [5000, 5000, 5000], ssid: '', to: '', from: '', smsu: '' };
+const DEF = { ph_low: 7.4, ph_high: 7.9, redox_low: 470, redox_high: 780, minutes: 1, alerts: true, flow_en: false, mix: 10, maxs: 300, vol: 60, rate: [10, 10, 15], flow: [80, 80, 80], tank: [5000, 5000, 5000], ssid: '', to: '', from: '', smsu: '', gsm1: '', gsm2: '' };
 const cfg = () => Object.assign({}, DEF, S.config || {});
 
 // ---------------------------------------------------------------- Liaison carte
@@ -31,7 +31,7 @@ const ERR = {
   parametre: 'Valeur refusée par la carte : hors limites.', seuils: 'Seuils incohérents : laisse au moins 0,2 pH et 20 mV d’écart.',
   mode_auto: 'Coupe d’abord le dosage automatique.', pompe_occupee: 'Une pompe tourne déjà.', instable: 'La mesure bouge encore. Attends qu’elle se stabilise.',
   pente_anormale: 'Écart anormal entre les deux solutions : sonde usée, solutions inversées ou câblage à revoir.', points_identiques: 'Les deux solutions donnent la même tension : sonde ou câblage à vérifier.',
-  aucun_point: 'Aucun point enregistré.', reseau_non_configure: 'Règle d’abord le Wi-Fi et l’adresse email.', push_non_configure: 'Règle le Wi-Fi et active les notifications d’abord.', sms_non_configure: 'Règle d’abord le Wi-Fi, l’identifiant et la clé Free Mobile.', sans_wifi: 'Le Nano n’a pas de Wi-Fi : pas d’envoi d’email.', inconnue: 'Le firmware de la carte est trop ancien : installe la version 3.'
+  aucun_point: 'Aucun point enregistré.', reseau_non_configure: 'Règle d’abord le Wi-Fi et l’adresse email.', push_non_configure: 'Règle le Wi-Fi et active les notifications d’abord.', numero: 'Entre un numéro complet, par exemple 06 12 34 56 78. Le code PIN ne contient que des chiffres.', sms_non_configure: 'Règle d’abord le Wi-Fi, l’identifiant et la clé Free Mobile.', sans_wifi: 'Le Nano n’a pas de Wi-Fi : pas d’envoi d’email.', inconnue: 'Le firmware de la carte est trop ancien : installe la version 3.'
 };
 const errText = e => ERR[e && e.message] || 'Échec : ' + (e && e.message || 'inconnu');
 
