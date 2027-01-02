@@ -35,4 +35,4 @@ Prototype. Les firmwares passent 64 (ESP32), 81 (ESP32 avec modem 4G simulé) et
 
 ## Sécurité
 
-Ce montage injecte de l'acide et du chlore. Leur mélange hors du bassin dégage un gaz mortel : bidons, tuyaux et points d'injection séparés. Alimente les pompes en 12 V depuis une sortie asservie à la filtration, fais raccorder le 230 V par un électricien, et essaie d'abord à l'eau claire. Garde un contrôle manuel régulier de l'eau.
+Ce montage injecte de l'acide et du chlore. Leur mélange hors du bassin dégage un gaz mortel : bidons, tuyaux et points d'injection séparés. Le contact de débit est obligatoire : il coupe le 12 V des pompes quand l'eau ne circule pas (`schemas/schema5_un_seul_cable.png`), fais raccorder le 230 V par un électricien, et essaie d'abord à l'eau claire. Garde un contrôle manuel régulier de l'eau.
